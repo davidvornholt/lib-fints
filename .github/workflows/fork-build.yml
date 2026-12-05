@@ -6,8 +6,9 @@ name: Fork build
 # publishes or finds the package current closes it.
 #
 # The prepare job runs upstream's code (install, build, tests) and has no
-# credentials. The release job has them and runs none of the repository's code:
-# it only pushes the merges or publishes the package the prepare job left.
+# credentials. The release job has them and runs no code that came from
+# upstream: it repeats the tested merges from trusted refs with dv's own
+# scripts and pushes them, or publishes the package the prepare job packed.
 on:
   schedule:
     - cron: "23 5 * * *"
@@ -33,7 +34,7 @@ jobs:
       contents: read
     outputs:
       state: ${{ steps.prepare.outputs.state }}
-      sha: ${{ steps.prepare.outputs.sha }}
+      tree: ${{ steps.prepare.outputs.tree }}
       version: ${{ steps.prepare.outputs.version }}
       plan-ended: ${{ steps.plan-end.outputs.plan-ended }}
     steps:
@@ -71,8 +72,8 @@ jobs:
           mkdir -p "$(dirname "$REASON_FILE")" "$OUT_DIR"
           bash .github/fork/prepare.sh
 
-      - name: Keep the merges or the package for the release job
-        if: steps.prepare.outputs.state == 'merged' || steps.prepare.outputs.state == 'publish'
+      - name: Keep the package for the release job
+        if: steps.prepare.outputs.state == 'publish'
         uses: actions/upload-artifact@v7
         with:
           name: release
@@ -106,22 +107,24 @@ jobs:
           fetch-depth: 0
           ssh-key: ${{ secrets.FORK_DEPLOY_KEY }}
 
-      - name: Fetch the merges or the package
+      # Copied before the merges, so that only dv's own scripts run here
+      - name: Push the merges to dv
+        if: needs.prepare.outputs.state == 'merged'
+        env:
+          REASON_FILE: ${{ runner.temp }}/reason/fork-build-reason.md
+          EXPECTED_TREE: ${{ needs.prepare.outputs.tree }}
+          PLAN_ENDED: ${{ needs.prepare.outputs.plan-ended }}
+        run: |
+          mkdir -p "$(dirname "$REASON_FILE")"
+          cp -r .github/fork "$RUNNER_TEMP/fork"
+          bash "$RUNNER_TEMP/fork/push-merges.sh"
+
+      - name: Fetch the package
+        if: needs.prepare.outputs.state == 'publish'
         uses: actions/download-artifact@v8
         with:
           name: release
           path: ${{ runner.temp }}/release
-
-      - name: Push the merges to dv
-        if: needs.prepare.outputs.state == 'merged'
-        env:
-          SHA: ${{ needs.prepare.outputs.sha }}
-          BUNDLE: ${{ runner.temp }}/release/dv.bundle
-        run: |
-          git fetch --quiet "$BUNDLE" "$SHA"
-          # Not forced: when dv moved on meanwhile, the push fails and the next run merges again
-          git push --quiet origin "$SHA:refs/heads/dv"
-          echo "Pushed $SHA to dv. The run that push starts publishes it."
 
       - name: Setup Node.js
         if: needs.prepare.outputs.state == 'publish'
@@ -133,25 +136,50 @@ jobs:
       # Trusted publishing needs npm 11.5.1 or later
       - name: Install npm 11
         if: needs.prepare.outputs.state == 'publish'
+        working-directory: ${{ runner.temp }}
         run: npm install -g npm@11
 
+      # The prepare job ran upstream's code, so its package is checked before it goes out,
+      # and npm runs outside the checkout, where no project .npmrc reaches it
       - name: Publish the package
         if: needs.prepare.outputs.state == 'publish'
         env:
           # Empty once trusted publishing is set up; npm then uses the workflow's OIDC token
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           PACKAGE: ${{ runner.temp }}/release/package.tgz
-        run: npm publish "$PACKAGE" --ignore-scripts --provenance --access public --tag latest
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REASON_FILE: ${{ runner.temp }}/reason/fork-build-reason.md
+        run: |
+          mkdir -p "$(dirname "$REASON_FILE")"
+          cd "$(mktemp -d)"
+          if ! tar -xzOf "$PACKAGE" package/package.json | node -e '
+            const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const ok = m.name === "@davidvornholt/lib-fints" && m.version === process.env.VERSION &&
+              /^\d+\.\d+\.\d+$/.test(m.version) && m.gitHead === process.env.GITHUB_SHA &&
+              m.publishConfig === undefined;
+            process.exit(ok ? 0 : 1);'; then
+            echo "The packed package doesn't name @davidvornholt/lib-fints $VERSION built from $GITHUB_SHA, or it sets publishConfig, so the release job doesn't publish it." | tee "$REASON_FILE"
+            exit 1
+          fi
+          npm publish "$PACKAGE" --registry https://registry.npmjs.org/ --ignore-scripts --provenance --access public --tag latest
 
       # Only a pointer: npm records which commit each version was built from
       - name: Tag the published commit
         if: needs.prepare.outputs.state == 'publish'
         env:
-          SHA: ${{ needs.prepare.outputs.sha }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          git tag "dv-$VERSION" "$SHA"
+          git tag "dv-$VERSION" "$GITHUB_SHA"
           git push --quiet origin "refs/tags/dv-$VERSION"
+
+      - name: Keep the reason of the failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reason
+          path: ${{ runner.temp }}/reason
+          if-no-files-found: ignore
+          retention-days: 7
 
   report:
     needs: [prepare, release]
@@ -173,11 +201,28 @@ jobs:
     steps:
       # Only the reporting scripts, with the job's own token, so that a broken deploy key still gets reported
       - name: Checkout the reporting scripts
+        id: checkout
         uses: actions/checkout@v7
         with:
           ref: dv
           sparse-checkout: .github/fork
           persist-credentials: false
+
+      # Without the scripts, at least the run gets reported
+      - name: Report that the scripts can't be checked out
+        if: failure() && steps.checkout.outcome == 'failure'
+        run: |
+          if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label fork-build --json number --jq '.[0].number // ""')" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --label fork-build \
+              --title "The fork build can't follow upstream" \
+              --body "**Problem.** The fork build stopped and couldn't check out dv to report why, so Kontor stays on the last published version of \`@davidvornholt/lib-fints\`.
+
+          **Outcome.** The fork build publishes again or finds the package current, and the run that does closes this issue.
+
+          ## Evidence
+
+          Run: $RUN_URL"
+          fi
 
       - name: Fetch the reason of the failure
         if: env.FAILED == 'true'

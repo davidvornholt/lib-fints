@@ -17,6 +17,8 @@ manifest.description = `Fork of lib-fints with SEPA credit transfers ahead of it
 manifest.repository = { type: 'git', url: 'git+https://github.com/davidvornholt/lib-fints.git' };
 manifest.homepage = 'https://github.com/davidvornholt/lib-fints/blob/dv/FORK.md';
 manifest.bugs = { url: 'https://github.com/davidvornholt/lib-fints/issues' };
+// The release job publishes to npm's registry and nowhere else
+delete manifest.publishConfig;
 // The source and everything its build needs, so that the package can be rebuilt from it
 manifest.files = [
 	...new Set([
