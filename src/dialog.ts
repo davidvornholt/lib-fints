@@ -57,6 +57,14 @@ export class Dialog {
 	 */
 	private pendingPortions: Segment[] = [];
 
+	/**
+	 * The PIN/TAN management order (such as HKTAB) this dialog is opened for. Its
+	 * initialisation then refers to that order in its HKTAN instead of to HKIDN, carries
+	 * the TAN media name only when one is known, and adds no further orders (FinTS PIN/TAN
+	 * chapter B.4.3.1).
+	 */
+	initTanReference?: string;
+
 	constructor(
 		public config: FinTSConfig,
 		syncSystemId: boolean = false,
@@ -369,11 +377,14 @@ export class Dialog {
 		});
 
 		if (isTanMethodNeeded && canSendTanSegment(this.config)) {
+			// The bank ignores the TAN media name in an initialisation for a PIN/TAN management
+			// order, so none is made up there
+			const managementOrder = isCustomerOrder ? undefined : this.initTanReference;
 			const hktan: HKTANSegment = {
 				header: { segId: HKTAN.Id, segNr: 0, version: tanMethod?.version ?? 0 },
 				tanProcess: TanProcess.Process4,
-				segId: this.currentInteraction.segId,
-				tanMedia: this.getTanMediaName(),
+				segId: managementOrder ?? this.currentInteraction.segId,
+				tanMedia: managementOrder ? this.config.tanMediaName : this.getTanMediaName(),
 			};
 
 			message.addSegment(hktan);
@@ -517,6 +528,11 @@ export class Dialog {
 
 			if (!answer || !answer.params || answer.params.length === 0) {
 				throw new Error('Expected bank answer to contain continuation mark parameters (code 3040)');
+			}
+
+			// Asking again with the same mark would only fetch the same portion again
+			if (answer.params[0] === segmentWithContinuation.continuationMark) {
+				throw new Error('Bank sent the same continuation mark again instead of the next portion');
 			}
 
 			segmentWithContinuation.continuationMark = answer.params[0];

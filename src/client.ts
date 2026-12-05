@@ -35,6 +35,7 @@ import {
 } from './interactions/portfolioInteraction.js';
 import { StatementInteractionCAMT } from './interactions/statementInteractionCAMT.js';
 import { StatementInteractionMT940 } from './interactions/statementInteractionMT940.js';
+import { TanMediaInteraction, type TanMediaResponse } from './interactions/tanMediaInteraction.js';
 import { buildPain001, type CreditTransfer, selectPain001Format } from './pain001Builder.js';
 import { DKKKU } from './segments/DKKKU.js';
 import type { HISPASParameter } from './segments/HISPAS.js';
@@ -47,6 +48,7 @@ import { HKKAZ } from './segments/HKKAZ.js';
 import { HKKKU } from './segments/HKKKU.js';
 import { HKSAL } from './segments/HKSAL.js';
 import { HKSPA } from './segments/HKSPA.js';
+import { HKTAB } from './segments/HKTAB.js';
 import { HKVPA } from './segments/HKVPA.js';
 import { HKVPP } from './segments/HKVPP.js';
 import { HKWPD } from './segments/HKWPD.js';
@@ -114,6 +116,23 @@ export class FinTSClient {
 	 */
 	selectTanMedia(tanMediaName: string): void {
 		this.config.selectTanMedia(tanMediaName);
+	}
+
+	/**
+	 * Fetches the names of the user's active TAN media (HKTAB), such as the device a pushTAN
+	 * app runs on, so that one can be chosen with selectTanMedia().
+	 *
+	 * The dialog's initialisation refers to HKTAB in its HKTAN instead of to HKIDN, as FinTS
+	 * PIN/TAN chapter B.4.3.1 prescribes for PIN/TAN management orders, and the bank ignores
+	 * the TAN media name there. This works before the client knows a TAN media name, which a
+	 * TAN method that requires one would otherwise need for the dialog initialisation.
+	 * @returns the TAN media response, with the names in tanMediaList
+	 */
+	async getTanMedia(): Promise<TanMediaResponse> {
+		return (await this.startCustomerOrderInteraction(
+			new TanMediaInteraction(),
+			HKTAB.Id,
+		)) as TanMediaResponse;
 	}
 
 	/**
@@ -609,10 +628,16 @@ export class FinTSClient {
 		}
 	}
 
+	/**
+	 * @param initTanReference the order a PIN/TAN management dialog's initialisation refers
+	 * to in its HKTAN (see Dialog.initTanReference)
+	 */
 	private async startCustomerOrderInteraction(
 		interaction: CustomerOrderInteraction,
+		initTanReference?: string,
 	): Promise<ClientResponse> {
 		this.currentDialog = new Dialog(this.config, false);
+		this.currentDialog.initTanReference = initTanReference;
 		this.currentDialog.addCustomerInteraction(interaction);
 		const responses = await this.currentDialog.start();
 
