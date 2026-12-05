@@ -1,0 +1,95 @@
+name: Fork build
+
+# Keeps dv on upstream's latest release and on #50's branch and publishes
+# @davidvornholt/lib-fints; FORK.md explains the plan. When that can't happen
+# on its own, the run opens an issue labelled fork-build, and the next
+# successful run closes it.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  push:
+    branches:
+      - dv
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs queue, because a run that pushes merges starts the run that publishes them.
+concurrency:
+  group: fork-build
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      # Pushes go through the deploy key, which may also push upstream's workflow changes
+      contents: read
+      issues: write
+      # npm trusted publishing and provenance
+      id-token: write
+      # Re-enables this workflow, which GitHub disables after 60 days without activity
+      actions: write
+    steps:
+      - name: Checkout dv
+        uses: actions/checkout@v7
+        with:
+          ref: dv
+          fetch-depth: 0
+          ssh-key: ${{ secrets.FORK_DEPLOY_KEY }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm 11.5.1 or later
+      - name: Install npm 11
+        run: npm install -g npm@11
+
+      - name: Follow upstream, test and publish
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REASON_FILE: ${{ runner.temp }}/fork-build-reason.md
+          # Empty once trusted publishing is set up; npm then uses the workflow's OIDC token
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bash .github/fork/build.sh
+
+      - name: Keep the schedule enabled
+        if: always() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/fork-build.yml/enable"
+
+      - name: Report the failure in an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REASON_FILE: ${{ runner.temp }}/fork-build-reason.md
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash .github/fork/report.sh failure
+
+      - name: Close the failure issue
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PUBLISHED: ${{ steps.build.outputs.published }}
+        run: bash .github/fork/report.sh success
+
+      - name: Report the end of the plan
+        if: always() && steps.build.outputs.plan-ended != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_ENDED: ${{ steps.build.outputs.plan-ended }}
+        run: bash .github/fork/report.sh plan-ended
