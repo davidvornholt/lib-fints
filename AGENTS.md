@@ -6,4 +6,4 @@ Run `pnpm exec biome check --fix` (lint + format) on any file you touched. `pnpm
 
 ## This fork
 
-This is David's fork, which publishes its own build of the library from the `dv` branch. Read `FORK.md` before changing anything.
+Read `FORK.md` before changing anything.

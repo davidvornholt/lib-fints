@@ -12,7 +12,7 @@ open_issue() {
 
 case "$1" in
 failure)
-	reason="The run failed before it named a reason; its log shows the failing step."
+	reason="The run failed before it named a reason; its log shows the failing job and step."
 	if [ -s "${REASON_FILE:-}" ]; then
 		reason=$(cat "$REASON_FILE")
 	fi
@@ -22,7 +22,7 @@ failure)
 			--title "The fork build can't follow upstream" \
 			--body "**Problem.** The fork build stopped, so \`@davidvornholt/lib-fints\` doesn't get upstream's latest release or the latest changes of the transfer pull request (\`robocode13/lib-fints#50\`), and Kontor stays on the last published version.
 
-**Outcome.** The fork build runs through again, and the run that succeeds closes this issue.
+**Outcome.** The fork build publishes again or finds the published package current, and the run that does closes this issue.
 
 ## Evidence
 
@@ -31,8 +31,8 @@ $reason
 Run: $RUN_URL
 
 FORK.md says how to repair the build."
-	elif ! gh issue view "$issue" --repo "$GITHUB_REPOSITORY" --json body,comments \
-		--jq '[.body, .comments[].body] | join("\n")' | grep -qF -- "$reason"; then
+	elif [ "$(gh issue view "$issue" --repo "$GITHUB_REPOSITORY" --json body,comments |
+		jq --arg reason "$reason" '[.body, .comments[].body] | any(contains($reason))')" != true ]; then
 		gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "The build now fails for another reason:
 
 $reason

@@ -2,8 +2,12 @@ name: Fork build
 
 # Keeps dv on upstream's latest release and on #50's branch and publishes
 # @davidvornholt/lib-fints; FORK.md explains the plan. When that can't happen
-# on its own, the run opens an issue labelled fork-build, and the next
-# successful run closes it.
+# on its own, the run opens an issue labelled fork-build, and the next run that
+# publishes or finds the package current closes it.
+#
+# The prepare job runs upstream's code (install, build, tests) and has no
+# credentials. The release job has them and runs none of the repository's code:
+# it only pushes the merges or publishes the package the prepare job left.
 on:
   schedule:
     - cron: "23 5 * * *"
@@ -22,24 +26,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      # Pushes go through the deploy key, which may also push upstream's workflow changes
       contents: read
-      issues: write
-      # npm trusted publishing and provenance
-      id-token: write
-      # Re-enables this workflow, which GitHub disables after 60 days without activity
-      actions: write
+    outputs:
+      state: ${{ steps.prepare.outputs.state }}
+      sha: ${{ steps.prepare.outputs.sha }}
+      version: ${{ steps.prepare.outputs.version }}
+      plan-ended: ${{ steps.plan-end.outputs.plan-ended }}
     steps:
       - name: Checkout dv
         uses: actions/checkout@v7
         with:
           ref: dv
           fetch-depth: 0
-          ssh-key: ${{ secrets.FORK_DEPLOY_KEY }}
+          persist-credentials: false
 
       - name: Install pnpm
         uses: pnpm/action-setup@v6
@@ -50,46 +53,158 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 24
+
+      # Before any of upstream's code runs, because it reads the pull requests with the job's token
+      - name: Check whether upstream released SEPA transfers
+        id: plan-end
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/fork/plan-end.sh
+
+      - name: Follow upstream, test and pack
+        id: prepare
+        env:
+          REASON_FILE: ${{ runner.temp }}/reason/fork-build-reason.md
+          OUT_DIR: ${{ runner.temp }}/out
+          PLAN_ENDED: ${{ steps.plan-end.outputs.plan-ended }}
+        run: |
+          mkdir -p "$(dirname "$REASON_FILE")" "$OUT_DIR"
+          bash .github/fork/prepare.sh
+
+      - name: Keep the merges or the package for the release job
+        if: steps.prepare.outputs.state == 'merged' || steps.prepare.outputs.state == 'publish'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+
+      - name: Keep the reason of the failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reason
+          path: ${{ runner.temp }}/reason
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.state == 'merged' || needs.prepare.outputs.state == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # Pushes go through the deploy key
+      contents: read
+      # npm trusted publishing and provenance
+      id-token: write
+    steps:
+      - name: Checkout dv
+        uses: actions/checkout@v7
+        with:
+          ref: dv
+          fetch-depth: 0
+          ssh-key: ${{ secrets.FORK_DEPLOY_KEY }}
+
+      - name: Fetch the merges or the package
+        uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      - name: Push the merges to dv
+        if: needs.prepare.outputs.state == 'merged'
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          BUNDLE: ${{ runner.temp }}/release/dv.bundle
+        run: |
+          git fetch --quiet "$BUNDLE" "$SHA"
+          # Not forced: when dv moved on meanwhile, the push fails and the next run merges again
+          git push --quiet origin "$SHA:refs/heads/dv"
+          echo "Pushed $SHA to dv. The run that push starts publishes it."
+
+      - name: Setup Node.js
+        if: needs.prepare.outputs.state == 'publish'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
           registry-url: https://registry.npmjs.org
 
       # Trusted publishing needs npm 11.5.1 or later
       - name: Install npm 11
+        if: needs.prepare.outputs.state == 'publish'
         run: npm install -g npm@11
 
-      - name: Follow upstream, test and publish
-        id: build
+      - name: Publish the package
+        if: needs.prepare.outputs.state == 'publish'
         env:
-          GH_TOKEN: ${{ github.token }}
-          REASON_FILE: ${{ runner.temp }}/fork-build-reason.md
           # Empty once trusted publishing is set up; npm then uses the workflow's OIDC token
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: bash .github/fork/build.sh
+          PACKAGE: ${{ runner.temp }}/release/package.tgz
+        run: npm publish "$PACKAGE" --ignore-scripts --provenance --access public --tag latest
 
-      - name: Keep the schedule enabled
-        if: always() && github.event_name == 'schedule'
+      # Only a pointer: npm records which commit each version was built from
+      - name: Tag the published commit
+        if: needs.prepare.outputs.state == 'publish'
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/fork-build.yml/enable"
+          SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          git tag "dv-$VERSION" "$SHA"
+          git push --quiet origin "refs/tags/dv-$VERSION"
+
+  report:
+    needs: [prepare, release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      # Re-enables this workflow, which GitHub disables after 60 days without activity
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # Failed when a job failed, timed out or was cancelled
+      FAILED: ${{ needs.prepare.result != 'success' || (needs.release.result != 'success' && needs.release.result != 'skipped') }}
+      # Recovered only when dv's tip is published, not when the run merely pushed merges or found dv moved on
+      RECOVERED: ${{ needs.prepare.outputs.state == 'current' || (needs.prepare.outputs.state == 'publish' && needs.release.result == 'success') }}
+    steps:
+      # Only the reporting scripts, with the job's own token, so that a broken deploy key still gets reported
+      - name: Checkout the reporting scripts
+        uses: actions/checkout@v7
+        with:
+          ref: dv
+          sparse-checkout: .github/fork
+          persist-credentials: false
+
+      - name: Fetch the reason of the failure
+        if: env.FAILED == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: reason
+          path: ${{ runner.temp }}/reason
 
       - name: Report the failure in an issue
-        if: failure()
+        if: env.FAILED == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          REASON_FILE: ${{ runner.temp }}/fork-build-reason.md
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REASON_FILE: ${{ runner.temp }}/reason/fork-build-reason.md
         run: bash .github/fork/report.sh failure
 
       - name: Close the failure issue
-        if: success()
+        if: env.FAILED != 'true' && env.RECOVERED == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          PUBLISHED: ${{ steps.build.outputs.published }}
+          PUBLISHED: ${{ needs.release.result == 'success' && needs.prepare.outputs.version || '' }}
         run: bash .github/fork/report.sh success
 
       - name: Report the end of the plan
-        if: always() && steps.build.outputs.plan-ended != ''
+        if: needs.prepare.outputs.plan-ended != ''
         env:
-          GH_TOKEN: ${{ github.token }}
-          PLAN_ENDED: ${{ steps.build.outputs.plan-ended }}
+          PLAN_ENDED: ${{ needs.prepare.outputs.plan-ended }}
         run: bash .github/fork/report.sh plan-ended
+
+      - name: Keep the schedule enabled
+        if: github.event_name == 'schedule'
+        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/fork-build.yml/enable"
