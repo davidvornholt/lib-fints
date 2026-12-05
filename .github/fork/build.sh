@@ -92,7 +92,7 @@ fi
 log=$(mktemp)
 if ! { pnpm install --frozen-lockfile && pnpm run build && pnpm run test -- --run; } >"$log" 2>&1; then
 	cat "$log"
-	failures=$(grep -E '^ *(FAIL|×)|error TS|^ *✖|ERR_PNPM' "$log" | head -n 30 || true)
+	failures=$(grep -E '×|FAIL|error TS|ERR_PNPM' "$log" | head -n 30 || true)
 	what=${merged[*]:+after merging ${merged[*]}}
 	fail "Install, build or tests fail on dv ${what:-at $(git rev-parse --short HEAD)}:
 \`\`\`

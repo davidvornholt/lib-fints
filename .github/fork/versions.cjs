@@ -23,11 +23,16 @@ const tags = fs
 	.split('\n')
 	.filter((tag) => /^dv-\d+\.\d+\.\d+$/.test(tag))
 	.map((tag) => ({ tag, version: parse(tag.slice(3)) }))
-	.sort((a, b) => a.version[0] - b.version[0] || a.version[1] - b.version[1] || a.version[2] - b.version[2]);
+	.sort(
+		(a, b) =>
+			a.version[0] - b.version[0] || a.version[1] - b.version[1] || a.version[2] - b.version[2],
+	);
 
 const builds = tags
 	.map(({ version }) => version)
-	.filter(([ma, mi, pa]) => ma === major && mi === minor && Math.floor(pa / BUILDS_PER_RELEASE) === patch)
+	.filter(
+		([ma, mi, pa]) => ma === major && mi === minor && Math.floor(pa / BUILDS_PER_RELEASE) === patch,
+	)
 	.map(([, , pa]) => pa % BUILDS_PER_RELEASE);
 const build = Math.max(0, ...builds) + 1;
 if (build >= BUILDS_PER_RELEASE) {
