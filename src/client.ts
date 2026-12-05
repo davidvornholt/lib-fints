@@ -1,5 +1,6 @@
 import { internationalAccount } from './accountDescriptor.js';
 import { type AccountRef, describeAccount } from './bankAccount.js';
+import { BankCommunicationError } from './bankCommunicationError.js';
 import { UpdUsage } from './codes.js';
 import { FinTSConfig } from './config.js';
 import { canSendTanSegment, Dialog } from './dialog.js';
@@ -43,6 +44,7 @@ import type { HIVPPSParameter } from './segments/HIVPPS.js';
 import { HKCAZ } from './segments/HKCAZ.js';
 import { HKCCS } from './segments/HKCCS.js';
 import { HKEKA } from './segments/HKEKA.js';
+import { HKEND } from './segments/HKEND.js';
 import { HKIDN } from './segments/HKIDN.js';
 import { HKKAZ } from './segments/HKKAZ.js';
 import { HKKKU } from './segments/HKKKU.js';
@@ -119,8 +121,16 @@ export class FinTSClient {
 	}
 
 	/**
+	 * Checks if the bank supports fetching the TAN media names (HKTAB)
+	 * @returns true if the bank supports fetching the TAN media names
+	 */
+	canGetTanMedia(): boolean {
+		return this.config.isTransactionSupported(HKTAB.Id);
+	}
+
+	/**
 	 * Fetches the names of the user's active TAN media (HKTAB), such as the device a pushTAN
-	 * app runs on, so that one can be chosen with selectTanMedia().
+	 * app runs on, so that one can be chosen with selectTanMedia(). Check canGetTanMedia() first.
 	 *
 	 * The dialog's initialisation refers to HKTAB in its HKTAN instead of to HKIDN, as FinTS
 	 * PIN/TAN chapter B.4.3.1 prescribes for PIN/TAN management orders, and the bank ignores
@@ -609,6 +619,8 @@ export class FinTSClient {
 	 * @param transferId the `transferId` of the transfer to drop
 	 * @throws Error while a step of the transfer still waits for the bank's answer: that
 	 * answer may already have executed it
+	 * @throws BankCommunicationError when the bank's answer to the end of the dialog is lost:
+	 * the transfer is dropped here, but an approval in the app may still be open at the bank
 	 */
 	async cancelTransfer(transferId: string): Promise<void> {
 		const transfer = this.currentTransfer;
@@ -624,7 +636,13 @@ export class FinTSClient {
 		this.currentTransfer = undefined;
 
 		if (!transfer.dialog.hasEnded) {
-			await transfer.dialog.end();
+			const ended = (await transfer.dialog.end()).get(HKEND.Id);
+			// Without the bank's answer to HKEND an approval in the app may still be open
+			if (ended?.error) {
+				throw ended.error.cause instanceof BankCommunicationError
+					? ended.error.cause
+					: new BankCommunicationError(ended.error.message, { cause: ended.error.cause });
+			}
 		}
 	}
 
@@ -853,7 +871,9 @@ export class FinTSClient {
 
 		try {
 			order.lastResponse = undefined;
+			order.failedExchange = undefined;
 			await step();
+			this.throwFailedExchange(order);
 			response = this.toTransferResponse(order, dialog);
 			let waitedSeconds = 0;
 
@@ -878,6 +898,7 @@ export class FinTSClient {
 				await this.sleep(waitSeconds * 1000);
 				order.lastResponse = undefined;
 				await dialog.continueWith(new VopPollInteraction(order));
+				this.throwFailedExchange(order);
 				// The caller sees what the bank said on every poll of this call
 				const earlierAnswers: TransferResponse['bankAnswers'] = response.bankAnswers;
 				response = this.toTransferResponse(order, dialog);
@@ -972,6 +993,13 @@ export class FinTSClient {
 			failureReason:
 				'The dialog stopped before the transfer was sent, see bankAnswers. The transfer was not executed.',
 		};
+	}
+
+	/** See TransferOrderInteraction.prepareFailedResponse() */
+	private throwFailedExchange(order: CreditTransferOrder): void {
+		if (order.failedExchange) {
+			throw order.failedExchange;
+		}
 	}
 
 	/** The response of a transfer step the bank did not answer */
