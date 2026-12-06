@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { internationalAccount } from './accountDescriptor.js';
 import { type AccountRef, describeAccount } from './bankAccount.js';
 import { BankCommunicationError } from './bankCommunicationError.js';
@@ -11,10 +12,15 @@ import {
 import { CreditCardStatementInteraction } from './interactions/creditcardStatementInteraction.js';
 import { CreditCardStatementInteractionHKKKU } from './interactions/creditcardStatementInteractionHKKKU.js';
 import {
+	acceptedTransfer,
 	CreditTransferInteraction,
 	CreditTransferOrder,
 	type PreparedTransfer,
+	stoppedTransfer,
+	type TransferDetails,
+	type TransferRejected,
 	type TransferResponse,
+	type TransferUncertain,
 	VopAuthorizationInteraction,
 	type VopParameters,
 	VopPollInteraction,
@@ -38,6 +44,7 @@ import { StatementInteractionCAMT } from './interactions/statementInteractionCAM
 import { StatementInteractionMT940 } from './interactions/statementInteractionMT940.js';
 import { TanMediaInteraction, type TanMediaResponse } from './interactions/tanMediaInteraction.js';
 import { buildPain001, type CreditTransfer, selectPain001Format } from './pain001Builder.js';
+import { errorMessage, type ResponseError, toResponseError } from './responseError.js';
 import { DKKKU } from './segments/DKKKU.js';
 import type { HISPASParameter } from './segments/HISPAS.js';
 import type { HIVPPSParameter } from './segments/HIVPPS.js';
@@ -78,6 +85,26 @@ type PendingTransfer = {
 	/** Whether a step of the transfer has been sent and its answer is not handled yet */
 	inFlight: boolean;
 };
+
+/**
+ * A unique end-to-end reference for a transfer the caller gave none: 32 hexadecimal digits,
+ * within the 35 characters and the character set SEPA allows
+ */
+function withEndToEndId(endToEndId: string | undefined): string | undefined {
+	return endToEndId === undefined || endToEndId === ''
+		? randomBytes(16).toString('hex')
+		: endToEndId;
+}
+
+/**
+ * The error of a failed transfer step as a response reports it: for a failed exchange the
+ * underlying error, such as the TimeoutError, is the cause, as for every other response
+ */
+function toExchangeError(error: unknown): ResponseError {
+	return error instanceof BankCommunicationError
+		? { message: error.message, cause: error.cause ?? error }
+		: toResponseError(error);
+}
 
 const STEP_IN_FLIGHT =
 	'the transfer is still waiting for the answer to its previous step; wait for that response';
@@ -472,24 +499,24 @@ export class FinTSClient {
 	 * - `success` and neither flag: the bank accepted the transfer.
 	 * - `success: false`: the transfer stopped; `bankAnswers` and `failureReason` say why. Anything
 	 *   unexpected, such as an unknown result code or a missing VoP ID, ends it this way. With
-	 *   `outcomeUncertain` the bank may have executed the order without confirming it (it
+	 *   `retrySafe` the bank did not execute it. With `outcomeUncertain` the bank may have
+	 *   executed it without confirming it (the order went out and its answer got lost, it
 	 *   received the order and a later step failed or timed out, it answered 9000, or it
-	 *   reported an execution its other answers contradict): check the account before
-	 *   sending it again.
+	 *   reported an execution its other answers contradict): check the account, for example
+	 *   for the `endToEndId` in the statements, before sending it again.
 	 *
 	 * While the bank is still checking the payee, the call asks again until the result is
 	 * there; `bankAnswers` then holds the answers to every one of these messages.
 	 *
 	 * Only one transfer can be in progress per client. Every response carries the same
-	 * `transferId` for it.
+	 * `transferId` and `endToEndId` for it; without an `endToEndId` of the caller's, the
+	 * library generates a unique one.
 	 *
 	 * @param account - the account to transfer from, must be an account available in the config.bankingInformation.upd.bankAccounts with an IBAN
 	 * @param transfer - the payee, amount and purpose
-	 * @returns the transfer response
+	 * @returns the transfer response; a failed exchange with the bank is a response too
 	 * @throws SepaValidationError when the transfer data is invalid
-	 * @throws Error when a transfer is already in progress, the account cannot transfer, or the
-	 * connection fails; an error after the first message was sent leaves the outcome unknown,
-	 * check the account before trying again
+	 * @throws Error when a transfer is already in progress or the account cannot transfer
 	 */
 	async transfer(account: AccountRef, transfer: CreditTransfer): Promise<TransferResponse> {
 		if (this.currentTransfer) {
@@ -509,7 +536,7 @@ export class FinTSClient {
 						bic: transfer.bic,
 						amount: transfer.amount,
 						purpose: transfer.purpose,
-						endToEndId: transfer.endToEndId,
+						endToEndId: withEndToEndId(transfer.endToEndId),
 						debtorName: transfer.debtorName,
 					}
 				: transfer;
@@ -615,18 +642,22 @@ export class FinTSClient {
 	/**
 	 * Drops the transfer in progress without executing it and ends its dialog. Call it after a
 	 * response with `requiresVopConfirmation` or `requiresTan` when the user decides against the
-	 * transfer. Does nothing when that transfer is no longer in progress.
+	 * transfer.
 	 * @param transferId the `transferId` of the transfer to drop
+	 * @returns the dropped transfer: `retrySafe` when the order was not sent yet, or when the
+	 * bank confirmed the end of the dialog and nothing it said allows that it executes the
+	 * order; otherwise `outcomeUncertain`, for example when an approval in the app may still be
+	 * open. Undefined when that transfer is no longer in progress, and nothing is sent then.
 	 * @throws Error while a step of the transfer still waits for the bank's answer: that
 	 * answer may already have executed it
-	 * @throws BankCommunicationError when the bank's answer to the end of the dialog is lost:
-	 * the transfer is dropped here, but an approval in the app may still be open at the bank
 	 */
-	async cancelTransfer(transferId: string): Promise<void> {
+	async cancelTransfer(
+		transferId: string,
+	): Promise<TransferRejected | TransferUncertain | undefined> {
 		const transfer = this.currentTransfer;
 
 		if (!transfer || transfer.order.transferId !== transferId) {
-			return;
+			return undefined;
 		}
 
 		if (transfer.inFlight) {
@@ -634,16 +665,53 @@ export class FinTSClient {
 		}
 
 		this.currentTransfer = undefined;
+		const { order, dialog } = transfer;
+		order.status = 'failed';
+		let ended: ClientResponse | undefined;
+		let failure: unknown;
 
-		if (!transfer.dialog.hasEnded) {
-			const ended = (await transfer.dialog.end()).get(HKEND.Id);
-			// Without the bank's answer to HKEND an approval in the app may still be open
-			if (ended?.error) {
-				throw ended.error.cause instanceof BankCommunicationError
-					? ended.error.cause
-					: new BankCommunicationError(ended.error.message, { cause: ended.error.cause });
-			}
+		try {
+			ended = dialog.hasEnded ? undefined : (await dialog.end()).get(HKEND.Id);
+		} catch (error) {
+			// Such as an answer that cannot be read: the dialog is over here all the same
+			failure = error;
 		}
+
+		const details: TransferDetails = {
+			...this.transferDetails(order, dialog),
+			bankAnswers: ended?.bankAnswers ?? [],
+			error: failure === undefined ? ended?.error : toExchangeError(failure),
+		};
+
+		if (!order.evidence.paymentSent) {
+			return stoppedTransfer(
+				details,
+				'The transfer was cancelled before it was sent. It was not executed.',
+				false,
+			);
+		}
+
+		// Without the bank's confirmation of the end of the dialog an approval in the app may
+		// still be open
+		const endRefused =
+			ended !== undefined &&
+			(!!ended.error ||
+				!ended.success ||
+				ended.requiresTan ||
+				ended.bankAnswers.some((answer) => answer.code >= 9000));
+
+		if (failure !== undefined || endRefused) {
+			return stoppedTransfer(
+				details,
+				'The transfer was cancelled, but the bank did not confirm the end of its dialog, so an approval in the app may still be open. Decline it there, and check the account before sending the transfer again.',
+				true,
+			);
+		}
+
+		// The end of the dialog says nothing about what the bank did before it, such as an
+		// approval given in the app in the meantime
+		const { reason, uncertain } = order.evidence.giveUp('The transfer was cancelled.');
+		return stoppedTransfer(details, reason, uncertain);
 	}
 
 	/**
@@ -882,15 +950,12 @@ export class FinTSClient {
 
 				if (waitedSeconds + waitSeconds > VOP_TIMEOUT_SECONDS) {
 					order.status = 'failed';
+					// The bank has the order and may still execute it once its check is done
 					const { reason, uncertain } = order.evidence.giveUp(
 						`The bank did not deliver the Verification of Payee result within ${VOP_TIMEOUT_SECONDS} seconds.`,
+						true,
 					);
-					response = {
-						...response,
-						success: false,
-						outcomeUncertain: uncertain,
-						failureReason: reason,
-					};
+					response = stoppedTransfer(response, reason, uncertain);
 					break;
 				}
 
@@ -901,8 +966,8 @@ export class FinTSClient {
 				this.throwFailedExchange(order);
 				// The caller sees what the bank said on every poll of this call
 				const earlierAnswers: TransferResponse['bankAnswers'] = response.bankAnswers;
-				response = this.toTransferResponse(order, dialog);
-				response = { ...response, bankAnswers: [...earlierAnswers, ...response.bankAnswers] };
+				const next = this.toTransferResponse(order, dialog);
+				response = { ...next, bankAnswers: [...earlierAnswers, ...next.bankAnswers] };
 			}
 		} catch (error) {
 			release();
@@ -913,28 +978,39 @@ export class FinTSClient {
 			}
 
 			await this.endQuietly(dialog);
-			const { refused } = order.evidence;
+			order.status = 'failed';
+			const failure = errorMessage(error);
+			const details: TransferDetails = {
+				...(response ?? this.transferDetails(order, dialog)),
+				error: toExchangeError(error),
+			};
 
-			// Without an answer the outcome is unknown, as any error says; once the answers so
-			// far allow that the bank executes the payment, or the payment was refused here,
-			// the caller gets them with the uncertainty
-			if (!refused && !order.evidence.mayHaveExecuted()) {
+			// Once the order went out, a step without an answer may have left it at the bank, and
+			// the evidence says what else allows that the bank executes it
+			if (order.evidence.paymentSent) {
+				const { refused } = order.evidence;
+				const { reason } = order.evidence.giveUp(
+					refused ?? `The answer of the bank did not arrive (${failure}).`,
+					true,
+				);
+				return withUpdate(
+					stoppedTransfer(refused ? { ...details, error: undefined } : details, reason, true),
+				);
+			}
+
+			// Before the order went out, only a failed exchange is the bank's; anything else is
+			// a mistake in how the library is used
+			if (!(error instanceof BankCommunicationError)) {
 				throw error;
 			}
 
-			order.status = 'failed';
-			const { reason } = order.evidence.giveUp(
-				refused ?? `The answer of the bank did not arrive (${(error as Error).message}).`,
-				true,
+			return withUpdate(
+				stoppedTransfer(
+					details,
+					`The exchange with the bank failed before the transfer was sent (${failure}). The transfer was not executed.`,
+					false,
+				),
 			);
-			return withUpdate({
-				...(response ?? this.unanswered(order, dialog)),
-				success: false,
-				requiresTan: false,
-				requiresVopConfirmation: false,
-				outcomeUncertain: true,
-				failureReason: reason,
-			});
 		}
 
 		response = withUpdate(response);
@@ -972,27 +1048,18 @@ export class FinTSClient {
 			throw new Error('No response received for the transfer');
 		}
 
-		const transferResponse: TransferResponse = {
-			...response,
-			requiresVopConfirmation: false,
-			vop: order.vopResult,
-			transferId: order.transferId,
-			endToEndId: order.pain.endToEndId,
-			outcomeUncertain: false,
-		};
+		const details: TransferDetails = { ...this.transferDetails(order, dialog), ...response };
 
 		if (response.requiresTan && response.success && response.tanReference) {
-			return transferResponse;
+			return acceptedTransfer(details);
 		}
 
 		order.status = 'failed';
-		return {
-			...transferResponse,
-			success: false,
-			requiresTan: false,
-			failureReason:
-				'The dialog stopped before the transfer was sent, see bankAnswers. The transfer was not executed.',
-		};
+		return stoppedTransfer(
+			details,
+			'The dialog stopped before the transfer was sent, see bankAnswers. The transfer was not executed.',
+			false,
+		);
 	}
 
 	/** See TransferOrderInteraction.prepareFailedResponse() */
@@ -1002,19 +1069,17 @@ export class FinTSClient {
 		}
 	}
 
-	/** The response of a transfer step the bank did not answer */
-	private unanswered(order: CreditTransferOrder, dialog: Dialog): TransferResponse {
+	/** What a transfer response says about the transfer, without anything the bank answered */
+	private transferDetails(order: CreditTransferOrder, dialog: Dialog): TransferDetails {
 		return {
 			dialogId: dialog.dialogId,
-			success: false,
 			bankingInformationUpdated: false,
 			bankAnswers: [],
 			requiresTan: false,
 			requiresVopConfirmation: false,
-			vop: order.vopResult,
+			vop: structuredClone(order.vopResult),
 			transferId: order.transferId,
 			endToEndId: order.pain.endToEndId,
-			outcomeUncertain: true,
 		};
 	}
 

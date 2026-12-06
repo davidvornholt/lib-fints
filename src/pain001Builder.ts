@@ -93,7 +93,10 @@ export type CreditTransfer = {
 	amount: number;
 	/** Unstructured remittance information (Verwendungszweck), at most 140 characters */
 	purpose?: string;
-	/** The end-to-end reference, at most 35 characters; NOTPROVIDED when omitted */
+	/**
+	 * The end-to-end reference, at most 35 characters. `FinTSClient.transfer()` generates a
+	 * unique one when it is omitted; `buildPain001()` alone writes NOTPROVIDED then.
+	 */
 	endToEndId?: string;
 	/**
 	 * The debtor's name, at most 70 characters. When omitted, the account holder from

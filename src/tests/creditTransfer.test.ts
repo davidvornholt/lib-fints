@@ -1,9 +1,21 @@
 import { readFileSync } from 'node:fs';
-import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	expectTypeOf,
+	it,
+	type MockInstance,
+	vi,
+} from 'vitest';
 import { FinTSClient } from '../client.js';
 import { UpdUsage } from '../codes.js';
 import { FinTSConfig } from '../config.js';
-import { extractVopResult } from '../interactions/creditTransferInteraction.js';
+import {
+	extractVopResult,
+	type TransferRejected,
+} from '../interactions/creditTransferInteraction.js';
 import { InitDialogInteraction } from '../interactions/initDialogInteraction.js';
 import type { Message } from '../message.js';
 import { PAIN_001_001_03, PAIN_001_001_09, SepaValidationError } from '../pain001Builder.js';
@@ -630,7 +642,8 @@ describe('FinTSClient SEPA credit transfer', () => {
 
 			const response = await client.transfer(ACCOUNT, TRANSFER);
 
-			expect(response.success).toBe(false);
+			// The bank has the order and may still execute it once its check is done
+			expect(response).toMatchObject({ success: false, outcomeUncertain: true, retrySafe: false });
 			expect(response.failureReason).toMatch(/within 60 seconds/);
 			expect(sleep).toHaveBeenCalledTimes(6);
 			expect(sentOrders().at(-1)).toEqual(['HKEND']);
@@ -1061,6 +1074,81 @@ describe('FinTSClient SEPA credit transfer', () => {
 		);
 
 		expect((await client.transfer(ACCOUNT, TRANSFER)).vop?.suggestedName).toBe('Herr Meier');
+	});
+
+	describe('end-to-end reference', () => {
+		const { endToEndId: _given, ...withoutReference } = TRANSFER;
+		const sentReference = (index: number) =>
+			/<EndToEndId>([^<]*)<\/EndToEndId>/.exec(
+				bank.sent[index].findSegment<HKCCSSegment>('HKCCS')?.sepaPainMessage ?? '',
+			)?.[1];
+
+		it('generates a unique one when none is given and returns it with every response', async () => {
+			bank.responses.push(
+				initOk(),
+				answer(WARNINGS, hirms(3, CHECK_RESULT), hivppSingle('RVNM')),
+				answer(OK, hirms(5, TAN_REQUIRED), hitan('TAN-REF-2')),
+				endOk(),
+			);
+
+			const first = await client.transfer(ACCOUNT, withoutReference);
+
+			expect(first.endToEndId).toMatch(/^[0-9a-f]{32}$/);
+			expect(sentReference(1)).toBe(first.endToEndId);
+
+			const confirmed = await client.confirmTransfer(first.transferId);
+
+			expect(confirmed.endToEndId).toBe(first.endToEndId);
+			expect(sentReference(2)).toBe(first.endToEndId);
+
+			const cancelled = await client.cancelTransfer(confirmed.transferId);
+
+			expect(cancelled?.endToEndId).toBe(first.endToEndId);
+
+			bank.sent = [];
+			bank.responses.push(initOk(), answer(WARNINGS, hirms(3, CHECK_RESULT), hivppSingle('RVNM')));
+			const second = await client.transfer(ACCOUNT, { ...withoutReference, endToEndId: '' });
+
+			expect(second.endToEndId).toMatch(/^[0-9a-f]{32}$/);
+			expect(second.endToEndId).not.toBe(first.endToEndId);
+		});
+
+		it('refuses a reference that is neither a text nor left out, sending nothing', async () => {
+			for (const endToEndId of [false, 0, null]) {
+				await expect(
+					client.transfer(ACCOUNT, {
+						...TRANSFER,
+						endToEndId: endToEndId as unknown as string,
+					}),
+				).rejects.toBeInstanceOf(SepaValidationError);
+			}
+			expect(bank.sent).toHaveLength(0);
+		});
+
+		it('returns it also when the transfer stops before anything is sent', async () => {
+			bank.responses.push(answer(OK, hirms(3, '9800::Dialog abgebrochen.')));
+
+			const response = await client.transfer(ACCOUNT, withoutReference);
+
+			expect(response).toMatchObject({ success: false, retrySafe: true });
+			expect(response.endToEndId).toMatch(/^[0-9a-f]{32}$/);
+		});
+
+		it('lets TypeScript tell the outcomes apart', async () => {
+			bank.responses.push(initOk(), answer(OK, hirms(4, '9210::Auftrag abgelehnt.')), endOk());
+
+			const response = await client.transfer(ACCOUNT, TRANSFER);
+
+			expectTypeOf(response.retrySafe).toEqualTypeOf<boolean>();
+			if (!response.success && !response.outcomeUncertain) {
+				expectTypeOf(response).toEqualTypeOf<TransferRejected>();
+				expectTypeOf(response.retrySafe).toEqualTypeOf<true>();
+			}
+			if (response.outcomeUncertain) {
+				expectTypeOf(response.success).toEqualTypeOf<false>();
+			}
+			expect(response).toMatchObject({ success: false, outcomeUncertain: false, retrySafe: true });
+		});
 	});
 
 	describe('results for another payee', () => {
@@ -1547,6 +1635,9 @@ describe('FinTSClient SEPA credit transfer', () => {
 				expect(response.failureReason).toMatch(row.reason);
 			}
 
+			// Safe to send again exactly when the bank cannot have executed it
+			expect(response.retrySafe).toBe(!row.expected.success && !row.expected.outcomeUncertain);
+
 			if (row.expected.outcomeUncertain) {
 				expect(response.failureReason).toMatch(/Check the account/);
 				expect(response.failureReason).not.toMatch(/rejected|not executed/);
@@ -1674,11 +1765,11 @@ describe('FinTSClient SEPA credit transfer', () => {
 			expect(sentOrders().at(-1)).toEqual(['HKEND']);
 		});
 
-		it('on a poll answered with a TAN request', async () => {
+		it('on a poll answered with a TAN request for a deviation', async () => {
 			bank.responses.push(
 				initOk(),
 				answer(WARNINGS, hirms(3, '3040::Bitte erneut anfragen.:TP-0001'), hivppPending()),
-				answer(OK, hirms(3, TAN_REQUIRED), hivppSingle('RCVC'), hitan()),
+				answer(OK, hirms(3, TAN_REQUIRED), hivppSingle('RVNM'), hitan()),
 				endOk(),
 			);
 
@@ -1686,6 +1777,17 @@ describe('FinTSClient SEPA credit transfer', () => {
 
 			expect(response.success).toBe(false);
 			expect(sentOrders().at(-1)).toEqual(['HKEND']);
+		});
+
+		it('on a poll answered with a TAN request before the result is complete', async () => {
+			bank.responses.push(
+				initOk(),
+				answer(WARNINGS, hirms(3, '3040::Bitte erneut anfragen.:TP-0001'), hivppPending()),
+				answer(OK, hirms(3, TAN_REQUIRED), hivppPending(), hitan()),
+				endOk(),
+			);
+
+			expectStopped(await client.transfer(ACCOUNT, TRANSFER));
 		});
 	});
 
@@ -1937,12 +2039,21 @@ describe('FinTSClient SEPA credit transfer', () => {
 				},
 			};
 			const log = { log: (...values: unknown[]) => printed.push(values.map(String).join(' ')) };
-			await new AsyncFunction('client', 'account', 'rl', 'console', example)(
+			const saved: unknown[] = [];
+			const savePayment = async (payment: unknown) => {
+				// Saved before the transfer's first message, the login, goes out
+				expect(bank.sent).toHaveLength(0);
+				saved.push(payment);
+			};
+			await new AsyncFunction('client', 'account', 'rl', 'console', 'savePayment', example)(
 				client,
 				ACCOUNT,
 				rl,
 				log,
+				savePayment,
 			);
+			// The application's own reference is stored before anything is sent
+			expect(saved).toEqual([{ endToEndId: 'INVOICE-2026-001', status: 'sending' }]);
 			return { printed, questions };
 		};
 
@@ -1986,6 +2097,20 @@ describe('FinTSClient SEPA credit transfer', () => {
 			expect(printed).toContain('Verification of Payee: noMatch');
 			expect(printed).toContain('Bei Abweichungen haftet die Bank nicht.');
 			expect(printed.join('\n')).not.toMatch(/accepted/);
+			expect(printed.join('\n')).toMatch(/cancelled/);
+			expect(sentOrders().at(-1)).toEqual(['HKEND']);
+		});
+
+		it('warns when the end of a cancelled transfer got no answer', async () => {
+			bank.responses.push(
+				initOk(),
+				answer(WARNINGS, hirms(3, CHECK_RESULT), hivppSingle('RVNM')),
+				new Error('connection lost'),
+			);
+
+			const { printed } = await runExample(['no']);
+
+			expect(printed.join('\n')).toMatch(/may have executed the transfer/);
 			expect(sentOrders().at(-1)).toEqual(['HKEND']);
 		});
 	});
@@ -2095,7 +2220,7 @@ describe('FinTSClient SEPA credit transfer', () => {
 			expect(done).toMatchObject({ success: true, requiresTan: false });
 		});
 
-		it('passes on a connection error during the TAN step and drops the transfer', async () => {
+		it('reports a connection error during the TAN step as uncertain and drops the transfer', async () => {
 			bank.responses.push(
 				initOk(),
 				answer(
@@ -2109,9 +2234,12 @@ describe('FinTSClient SEPA credit transfer', () => {
 			);
 			await client.transfer(ACCOUNT, TRANSFER);
 
-			await expect(client.transferWithTan('TAN-REF-1', '123456')).rejects.toThrow(
-				'connection reset',
-			);
+			expect(await client.transferWithTan('TAN-REF-1', '123456')).toMatchObject({
+				success: false,
+				outcomeUncertain: true,
+				retrySafe: false,
+				error: { message: 'connection reset' },
+			});
 			// No HKEND over a connection that just failed
 			expect(sentOrders().at(-1)).toEqual(['HKTAN']);
 			await expect(client.transferWithTan('TAN-REF-1', '123456')).rejects.toThrow(

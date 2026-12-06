@@ -5,6 +5,7 @@ import type { InternationalAccount } from '../dataGroups/InternationalAccount.js
 import type { CustomerMessage, Message } from '../message.js';
 import type { Pain001Message } from '../pain001Builder.js';
 import type { Segment } from '../segment.js';
+import { HITAN, type HITANSegment } from '../segments/HITAN.js';
 import { HIVPP, type HIVPPSegment } from '../segments/HIVPP.js';
 import { HKCCS, type HKCCSSegment } from '../segments/HKCCS.js';
 import { HKVPA, type HKVPASegment } from '../segments/HKVPA.js';
@@ -17,8 +18,7 @@ import { VopCheck, type VopResult } from './vopCheck.js';
 export { extractVopResult, type VopResult, type VopResultCode } from './vopCheck.js';
 
 /**
- * The response to a SEPA credit transfer step. The transfer is done only when
- * `success` is true and neither `requiresTan` nor `requiresVopConfirmation` is.
+ * What every response to a SEPA credit transfer step carries
  * @property requiresVopConfirmation the bank checked the payee and waits for the
  * caller's decision: `FinTSClient.confirmTransfer()` authorises the transfer despite
  * the result in `vop`, `FinTSClient.cancelTransfer()` drops it
@@ -26,22 +26,97 @@ export { extractVopResult, type VopResult, type VopResultCode } from './vopCheck
  * @property transferId an opaque reference of this transfer, the same on every response to
  * it; `FinTSClient.confirmTransfer()` and `FinTSClient.cancelTransfer()` take it, so that a
  * decision about one transfer cannot act on another
- * @property endToEndId the end-to-end reference the transfer carries
- * @property failureReason why the transfer stopped, when `success` is false and the
- * bank answers alone do not say
- * @property outcomeUncertain the transfer stopped (`success` is false) and the bank may have
- * executed it all the same: it received the order (0010, 3070, an order it holds for its
- * authorisation) and a later step failed or timed out, it answered 9000, or it reported an
- * execution its other answers contradict. A receipt alone is no execution. Check the
- * account before sending it again.
+ * @property endToEndId the end-to-end reference the transfer carries: the caller's, or one
+ * the library generated when the caller gave none. It is the reference to look for in the
+ * account statements (`Transaction.e2eReference`).
+ * @property failureReason why the transfer stopped, when `success` is false
+ * @property outcomeUncertain the transfer stopped and the bank may have executed it all the
+ * same: check the account before sending it again
+ * @property retrySafe the transfer stopped and the bank did not execute it, so sending it
+ * again is no second payment. Anything but `true` means: don't send it again unchecked.
  */
-export interface TransferResponse extends ClientResponse {
+interface TransferResponseFields extends ClientResponse {
 	requiresVopConfirmation: boolean;
 	vop?: VopResult;
 	transferId: string;
 	endToEndId: string;
 	failureReason?: string;
 	outcomeUncertain: boolean;
+	retrySafe: boolean;
+}
+
+/**
+ * The bank accepted the step: the transfer waits for a decision (`requiresVopConfirmation`)
+ * or a TAN (`requiresTan`), or, with neither flag, the bank executed it
+ */
+export interface TransferAccepted extends TransferResponseFields {
+	success: true;
+	outcomeUncertain: false;
+	retrySafe: false;
+}
+
+/**
+ * The transfer stopped and the bank did not execute it: it rejected the order, the order
+ * never reached it, the payee check or the caller ended it before it could execute, or the
+ * caller cancelled it. `failureReason` and `bankAnswers` say why.
+ */
+export interface TransferRejected extends TransferResponseFields {
+	success: false;
+	failureReason: string;
+	outcomeUncertain: false;
+	retrySafe: true;
+}
+
+/**
+ * The transfer stopped after its order went out, and the bank may have executed it: an
+ * answer got lost, the bank received the order and a later step failed, it answered 9000, or
+ * its answers contradict each other. Check the account, for example for the `endToEndId` in
+ * the statements, before sending it again.
+ */
+export interface TransferUncertain extends TransferResponseFields {
+	success: false;
+	failureReason: string;
+	outcomeUncertain: true;
+	retrySafe: false;
+}
+
+/**
+ * The response to a SEPA credit transfer step. The transfer is done only when `success` is
+ * true and neither `requiresTan` nor `requiresVopConfirmation` is. Narrow it by `success`
+ * and `outcomeUncertain` (or `retrySafe`) before acting on a failure.
+ */
+export type TransferResponse = TransferAccepted | TransferRejected | TransferUncertain;
+
+/** The fields of a transfer response besides how it ended */
+export type TransferDetails = Omit<
+	TransferResponseFields,
+	'success' | 'failureReason' | 'outcomeUncertain' | 'retrySafe'
+> &
+	Partial<
+		Pick<TransferResponseFields, 'success' | 'failureReason' | 'outcomeUncertain' | 'retrySafe'>
+	>;
+
+export function acceptedTransfer(details: TransferDetails): TransferAccepted {
+	const { failureReason: _reason, ...rest } = details;
+	return { ...rest, success: true, outcomeUncertain: false, retrySafe: false };
+}
+
+/** @param uncertain whether the bank may have executed the transfer all the same */
+export function stoppedTransfer(
+	details: TransferDetails,
+	reason: string,
+	uncertain: boolean,
+): TransferRejected | TransferUncertain {
+	const stopped = {
+		...details,
+		success: false as const,
+		requiresTan: false,
+		requiresVopConfirmation: false,
+		failureReason: reason,
+	};
+	return uncertain
+		? { ...stopped, outcomeUncertain: true, retrySafe: false }
+		: { ...stopped, outcomeUncertain: false, retrySafe: true };
 }
 
 /**
@@ -278,6 +353,36 @@ function findHivpp(message: Message): HIVPPSegment | undefined {
 	return segments.find((segment) => segment.vopId !== undefined) ?? segments[0];
 }
 
+/**
+ * The response with the challenge a bank sends after a match it needs no HKVPA for (3091)
+ * without flagging it with 0030 or 3955, as phpFinTS and robocode13/lib-fints#51 expect of
+ * Atruvia banks (DK VoP specification E.8.1 rule 3). A HITAN of `noref`, or 3076 next to
+ * 3091, is no challenge: the bank executes the order without one (rule 2).
+ */
+function withChallengeAfterMatch(message: Message, base: ClientResponse): ClientResponse {
+	const hitan = message.findSegment<HITANSegment>(HITAN.Id);
+
+	if (
+		base.requiresTan ||
+		!base.success ||
+		!message.hasReturnCode(3091) ||
+		message.hasReturnCode(3076) ||
+		!hitan?.orderReference ||
+		hitan.orderReference === 'noref'
+	) {
+		return base;
+	}
+
+	return {
+		...base,
+		requiresTan: true,
+		tanReference: hitan.orderReference,
+		tanChallenge: hitan.challenge ?? '',
+		tanChallengeHhdUc: hitan.challengeHhdUc,
+		tanMediaName: hitan.tanMedia,
+	};
+}
+
 function withoutTan(response: ClientResponse): ClientResponse {
 	const {
 		tanReference: _reference,
@@ -333,6 +438,8 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 			};
 		}
 
+		base = withChallengeAfterMatch(message, base);
+
 		if (base.requiresTan && !base.tanReference) {
 			// A challenge that cannot be answered: the evidence so far decides
 			unreadable = 'The bank asked for a TAN without the reference of its challenge.';
@@ -374,8 +481,39 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 					);
 	}
 
+	override getTanMessageSegments(_config: FinTSConfig): Segment[] {
+		// After a match without 3091, HKVPA goes with the TAN (E.8.1, figure 3); only
+		// with the first TAN message, not with the status requests of a decoupled method
+		if (this.order.status === 'awaitingTan' && this.order.sendVopAuthorizationWithTan) {
+			this.order.sendVopAuthorizationWithTan = false;
+			return [this.order.createHkvpa()];
+		}
+
+		return [];
+	}
+
 	protected handleResponse(): void {
 		// Everything happens in handleClientResponse, which also sees TAN requests
+	}
+
+	/**
+	 * A match the bank asks the TAN for straight away goes to the TAN, with HKVPA unless the
+	 * bank answered 3091 (DK VoP specification E.8.1 rule 3 and figure 3); 3945 voids the
+	 * approval even for a match, searched in every answer, not only the HKTAN's: Commerzbank
+	 * attaches it elsewhere (observed at that bank, reported in python-fints PR #223)
+	 * @returns undefined when the result needs the caller's decision instead
+	 */
+	protected matchToTan(
+		message: Message,
+		base: ClientResponse,
+		result: VopResult,
+	): Proposal | undefined {
+		if (!base.requiresTan || message.hasReturnCode(3945) || result.result !== 'match') {
+			return undefined;
+		}
+
+		this.order.sendVopAuthorizationWithTan = !this.order.check.has(3091);
+		return 'tan';
 	}
 
 	/** What the answer allows next as far as the Verification of Payee is concerned */
@@ -471,12 +609,7 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 
 		if (outcome.status === 'failed') {
 			order.status = 'failed';
-			return {
-				...this.respond(withoutTan(base)),
-				success: false,
-				failureReason: outcome.reason,
-				outcomeUncertain: outcome.uncertain,
-			};
+			return stoppedTransfer(this.details(withoutTan(base)), outcome.reason, outcome.uncertain);
 		}
 
 		if (outcome.status === 'tan' || outcome.status === 'confirmation') {
@@ -485,7 +618,7 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 
 		if (outcome.status === 'tan') {
 			order.status = 'awaitingTan';
-			return this.respond(base);
+			return acceptedTransfer(this.details(base));
 		}
 
 		order.status =
@@ -494,10 +627,10 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 				: outcome.status === 'poll'
 					? 'polling'
 					: 'accepted';
-		return this.respond(withoutTan(base), outcome.status === 'confirmation');
+		return acceptedTransfer(this.details(withoutTan(base), outcome.status === 'confirmation'));
 	}
 
-	private respond(base: ClientResponse, requiresVopConfirmation = false): TransferResponse {
+	private details(base: ClientResponse, requiresVopConfirmation = false): TransferDetails {
 		return {
 			...base,
 			requiresVopConfirmation,
@@ -505,7 +638,6 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 			vop: structuredClone(this.order.vopResult),
 			transferId: this.order.transferId,
 			endToEndId: this.order.pain.endToEndId,
-			outcomeUncertain: false,
 		};
 	}
 }
@@ -540,17 +672,6 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 		return tanRequired || !!this.order.vopParameters;
 	}
 
-	override getTanMessageSegments(_config: FinTSConfig): Segment[] {
-		// After a match without 3091, HKVPA goes with the TAN (E.8.1, figure 3); only
-		// with the first TAN message, not with the status requests of a decoupled method
-		if (this.order.status === 'awaitingTan' && this.order.sendVopAuthorizationWithTan) {
-			this.order.sendVopAuthorizationWithTan = false;
-			return [this.order.createHkvpa()];
-		}
-
-		return [];
-	}
-
 	protected evaluate(message: Message, base: ClientResponse): Proposal {
 		if (this.order.status === 'awaitingTan' || this.step === 'confirm') {
 			return this.evaluateLater(message, base);
@@ -579,9 +700,6 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 
 	private evaluateSubmitWithVop(message: Message, base: ClientResponse): Proposal {
 		const order = this.order;
-		// Searched in every answer, not only the HKTAN's: Commerzbank attaches 3945
-		// elsewhere (observed at that bank, reported in python-fints PR #223)
-		const approvalVoided = message.hasReturnCode(3945);
 		const hivpp = findHivpp(message);
 		// 3091 with 3076 in this answer, the bank executed the order without a challenge
 		// (E.8.1 rule 2; Hamburger Sparkasse does this, as reported to python-fints): the
@@ -589,7 +707,8 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 		order.check.take(message, hivpp, order.evidence.touchdownPoint);
 
 		if (!hivpp) {
-			return { stop: 'The bank answered without a Verification of Payee result.' };
+			// Received, but neither checked nor refused: the bank may still execute it
+			return { stop: 'The bank answered without a Verification of Payee result.', uncertain: true };
 		}
 
 		if (hivpp.vopId === undefined) {
@@ -607,10 +726,10 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 
 		// The codes decide the flow, not the result (E.8.1): 3945 voids the approval
 		// even for a match
-		if (base.requiresTan && !approvalVoided && result.result === 'match') {
-			// 3091: the bank needs no HKVPA, the TAN alone answers the challenge (rule 3)
-			order.sendVopAuthorizationWithTan = !order.check.has(3091);
-			return 'tan';
+		const tan = this.matchToTan(message, base, result);
+
+		if (tan) {
+			return tan;
 		}
 
 		// A deviation, or a match the bank wants confirmed: the caller decides. A TAN
@@ -661,10 +780,20 @@ export class VopPollInteraction extends TransferOrderInteraction {
 	}
 
 	protected evaluate(message: Message, base: ClientResponse): Proposal {
-		const hivpp = findHivpp(message);
+		if (this.order.status === 'awaitingTan') {
+			// The TAN the bank asked for with the result of a poll
+			return this.evaluateLater(message, base);
+		}
 
-		if (!hivpp || base.requiresTan) {
-			return { stop: 'Unexpected answer to the Verification of Payee poll.' };
+		const hivpp = findHivpp(message);
+		// The bank has the order: an answer that neither checks nor refuses it leaves it open
+		const unexpected = {
+			stop: 'Unexpected answer to the Verification of Payee poll.',
+			uncertain: true,
+		};
+
+		if (!hivpp) {
+			return unexpected;
 		}
 
 		const check = this.order.check;
@@ -672,13 +801,20 @@ export class VopPollInteraction extends TransferOrderInteraction {
 
 		if (hivpp.vopId === undefined) {
 			// The VoP ID comes with the final part of the result (C.10.7.1.1)
-			return check.canPoll() ? 'poll' : { stop: NO_VOP_ID };
+			return check.canPoll() && !base.requiresTan ? 'poll' : { stop: NO_VOP_ID };
 		}
 
 		const result = this.order.readResult();
 
 		if (typeof result === 'string') {
 			return { stop: result };
+		}
+
+		if (base.requiresTan) {
+			// The challenge for the order may come with the final result, as with the first
+			// answer (as phpFinTS and robocode13/lib-fints#51 expect of Atruvia banks); anything
+			// but a match then is not expected
+			return this.matchToTan(message, base, result) ?? unexpected;
 		}
 
 		// No challenge was issued yet, so even a match goes back to the caller: the

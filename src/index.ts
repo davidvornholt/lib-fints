@@ -17,7 +17,10 @@ export * from './httpClient.js';
 export type { AccountBalanceResponse } from './interactions/balanceInteraction.js';
 export type { CreditCardStatementResponse } from './interactions/creditcardStatementInteraction.js';
 export type {
+	TransferAccepted,
+	TransferRejected,
 	TransferResponse,
+	TransferUncertain,
 	VopResult,
 	VopResultCode,
 } from './interactions/creditTransferInteraction.js';

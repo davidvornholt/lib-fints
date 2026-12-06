@@ -275,7 +275,8 @@ export class TransferEvidence {
 			this.waived ||= !this.executed && this.waivers.size === 2;
 		}
 
-		if (paymentHas(DUPLICATE) && (kind === 'continuation' || this.received !== undefined)) {
+		// A duplicate may be of an order the bank got in an earlier dialog and executed
+		if (paymentHas(DUPLICATE)) {
 			this.duplicate = true;
 		}
 
@@ -362,11 +363,11 @@ export class TransferEvidence {
 	}
 
 	/**
-	 * Whether the answers so far allow that the bank executes the payment, so that a step
-	 * that got no answer leaves the outcome uncertain
+	 * Whether a message carrying the payment has gone out: from then on, a step that gets no
+	 * answer may have left the order at the bank
 	 */
-	mayHaveExecuted(): boolean {
-		return this.executed || this.allowance(false) !== undefined;
+	get paymentSent(): boolean {
+		return this.submissions > 0;
 	}
 
 	/**
@@ -500,8 +501,11 @@ export class TransferEvidence {
 
 function roleOf(segment: Segment): AnswerRole {
 	if (segment.header.segId === HKTAN.Id) {
-		// The HKTAN for a poll authorises the poll, not the payment
-		return (segment as HKTANSegment).segId === HKVPP.Id ? 'check' : 'tan';
+		// The HKTAN that goes with a poll authorises the poll, not the payment; the TAN for a
+		// challenge (process 2, or S for its status) is the payment's, also when the challenge
+		// came with the result of a poll
+		const hktan = segment as HKTANSegment;
+		return hktan.tanProcess === TanProcess.Process4 && hktan.segId === HKVPP.Id ? 'check' : 'tan';
 	}
 
 	return ROLES[segment.header.segId] ?? 'message';

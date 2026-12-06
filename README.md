@@ -153,12 +153,16 @@ if (!client.canTransfer(account)) {
   return;
 }
 
+// saved before the call, so that the transfer can be found even if the call never returns
+const endToEndId = 'INVOICE-2026-001';
+await savePayment({ endToEndId, status: 'sending' });
+
 let response = await client.transfer(account, {
   name: 'Max Mustermann',
   iban: 'DE02120300000000202051',
   amount: 42.5,
   purpose: 'Invoice 2026-001',
-  endToEndId: 'INVOICE-2026-001',
+  endToEndId,
 });
 
 while (response.success && (response.requiresVopConfirmation || response.requiresTan)) {
@@ -178,8 +182,12 @@ while (response.success && (response.requiresVopConfirmation || response.require
     }
 
     if ((await rl.question('Send the transfer anyway? (yes/no) ')) !== 'yes') {
-      await client.cancelTransfer(response.transferId);
-      return;
+      const cancelled = await client.cancelTransfer(response.transferId);
+      if (!cancelled) {
+        return; // cancelled elsewhere already
+      }
+      response = cancelled;
+      break;
     }
     response = await client.confirmTransfer(response.transferId);
   } else {
@@ -191,10 +199,12 @@ while (response.success && (response.requiresVopConfirmation || response.require
 
 if (response.success) {
   console.log(`The bank accepted the transfer ${response.endToEndId}`);
-} else if (response.outcomeUncertain) {
-  console.log('The bank may have executed the transfer; check the account before sending it again');
-} else {
+} else if (response.retrySafe) {
+  // the bank did not execute it: it may be sent again
   console.log(response.failureReason, response.bankAnswers);
+} else {
+  // outcomeUncertain: the bank may have executed it
+  console.log('The bank may have executed the transfer; check the account before sending it again');
 }
 ```
 
@@ -205,8 +215,10 @@ Each call returns a `TransferResponse`:
 | `success` and `requiresVopConfirmation`    | The bank has checked the payee and waits for a decision; see `vop`      | `confirmTransfer(transferId)` or `cancelTransfer(transferId)` |
 | `success` and `requiresTan`                | The bank asks for the TAN                                               | `transferWithTan()` or `cancelTransfer(transferId)` |
 | `success`, neither flag                    | The bank reports the transfer as executed (0020, or 3091 with 3076)    | -                                       |
-| `success: false`                           | The transfer stopped; `failureReason` and `bankAnswers` say why         | -                                       |
-| `success: false` and `outcomeUncertain`    | The bank may have executed the transfer without confirming it: it received the order (0010, 0030, 3070), holds it for an approval or waived the checks (3091 with 3076), and a later step failed, got no answer or timed out; or it answered 9000, reported a duplicate (9390) or an authorisation of an order that may have been executed already (9210); or it reported an execution its other answers contradict | Check the account before sending it again |
+| `success: false` and `retrySafe`           | The transfer stopped and the bank did not execute it: it rejected the order, the order never reached it, or the payee check or the caller ended it; `failureReason` and `bankAnswers` say why | It may be sent again                   |
+| `success: false` and `outcomeUncertain`    | The bank may have executed the transfer without confirming it: the order went out and an answer got lost (`error` has the cause); it received the order (0010, 0030, 3070), holds it for an approval or waived the checks (3091 with 3076), and a later step failed or timed out; or it answered 9000, reported a duplicate (9390) or an authorisation of an order that may have been executed already (9210); or it reported an execution its other answers contradict | Check the account before sending it again |
+
+`TransferResponse` is a union of `TransferAccepted` (`success`), `TransferRejected` (`retrySafe`) and `TransferUncertain` (`outcomeUncertain`), so TypeScript makes a caller narrow it before reading how a transfer ended. A failure is safe to send again only with `retrySafe`; anything else means not without checking the account.
 
 The transfer is done only when `success` is true and neither `requiresTan` nor `requiresVopConfirmation` is.
 
@@ -230,11 +242,36 @@ Things to know before using it:
 - **The order goes to the bank once.** The only time it is sent again is with the confirmation of a payee check result (HKVPA with the order, as the DK specification has it), once, and only while the bank holds nothing of the first one that it could execute. Whatever else would send it again ends the transfer with `outcomeUncertain` instead.
 - **A decision holds for its result only.** When the bank sends a different payee check result after the user decided on one, with a TAN or a confirmation, the transfer ends instead of asking again: unexecuted where the bank holds nothing it could execute, otherwise with `outcomeUncertain`. Changing the `vop` of a response changes nothing.
 - **A TAN goes out with the TAN method of its challenge.** `confirmTransfer()` and `transferWithTan()` throw without sending anything when no TAN method of version 6 or later is selected, or, for a TAN, when it is not the method the challenge was issued for; the transfer stays pending, so select the method again and repeat the call.
-- **An exception after the first message leaves the outcome unknown.** If, for example, the connection fails while the order is at the bank, the bank may have executed it. Once the bank has received the order, a lost answer resolves with `outcomeUncertain` and the answers so far instead. Check the account before sending it again: sending it again is a new payment, even with the same `endToEndId`, and nothing stops the bank from executing both.
-- **The `endToEndId` identifies a transfer only when you give it one.** Without it, every transfer carries the shared `NOTPROVIDED`. Even a reference of your own may not show on the payer's statement, so finding a transfer there may need the account, the amount, the payee and the date.
+- **A lost answer leaves the outcome open.** If, for example, the connection fails while the order is at the bank, the bank may have executed it. When the order has gone out and an answer gets lost or can't be read, the response has `outcomeUncertain`, the answers so far and the cause in `error`; a failure before the order went out is a failed response with `retrySafe`. Nothing that happens with the bank is thrown. Check the account before sending an uncertain transfer again: sending it again is a new payment, even with the same `endToEndId`, and nothing stops the bank from executing both. Protecting against sending it twice is up to the application.
+- **Every transfer has an `endToEndId`.** Without one of the caller's, the library generates a unique one (32 hexadecimal digits). Every response returns it, so that the transfer can be looked up in the statements (see below).
 - **One transfer at a time.** A client handles one transfer at a time, in its own dialog, which stays open while the client waits for the decision or the TAN. Banks end idle dialogs after some minutes. Every response carries the `transferId` of its transfer; `confirmTransfer()` and `cancelTransfer()` take it, and `transferWithTan()` takes only the `tanReference` of the challenge outstanding, so that a late decision cannot act on another transfer. A call made while the previous one still waits for the bank throws without sending anything.
+- **Cancelling ends the dialog.** `cancelTransfer()` resolves with the transfer's response: `retrySafe` when the order was not sent yet, or when the bank confirmed the end of the dialog and nothing it said allows that it executes the order; otherwise `outcomeUncertain`, for example when an approval in the app may still be open.
 - **Synchronize once after upgrading.** A `bankingInformation` saved by an earlier release of this library lacks the bank's Verification of Payee parameters (HIVPPS), and `canTransfer()` stays false without them. `synchronize()` then asks the bank for its whole BPD again, keeping the system ID; persist the updated `bankingInformation` afterwards.
-- **Asynchronous checks are polled for up to 60 seconds.** Some banks deliver the VoP result only after a while; `transfer()` waits as long as the bank says before asking again, and stops the transfer when it would have to wait more than 60 seconds in total: unexecuted if the bank has not yet received the order, otherwise with `outcomeUncertain`, since the bank may still execute it.
+- **Asynchronous checks are polled for up to 60 seconds.** Some banks deliver the VoP result only after a while; `transfer()` waits as long as the bank says before asking again, and stops the transfer with `outcomeUncertain` when it would have to wait more than 60 seconds in total, since the bank has the order and may still execute it.
+
+#### Finding a transfer whose outcome is uncertain
+
+After `outcomeUncertain`, look for the transfer's `endToEndId` in the account's statements before deciding to send it again:
+
+```typescript
+const today = new Date();
+let statements = await client.getAccountStatements(account, today, today);
+while (statements.success && statements.requiresTan) {
+  const tan = await rl.question(statements.tanChallenge + ': ');
+  statements = await client.getAccountStatementsWithTan(statements.tanReference!, tan || undefined);
+}
+const booked = statements.success
+  ? statements.statements
+      .flatMap((statement) => statement.transactions)
+      .find((transaction) => transaction.e2eReference === endToEndId)
+  : undefined;
+```
+
+What to keep in mind:
+
+- **Save your own reference before calling `transfer()`.** If the process stops during the call, the response with the generated `endToEndId` is lost, so give the transfer an `endToEndId` of your own and store it first, as in the example above.
+- **Not finding it proves nothing.** Some banks don't show the end-to-end reference on the payer's side, and a transfer may show only once the bank has booked it, which can take until the next business day. Look for the amount, the payee's IBAN and the date as well, and ask the user to check the account in the bank's app when in doubt.
+- **Finding it settles it.** A booking with the transfer's `endToEndId` is the transfer; don't send it again.
 
 The transfer flow has been tested against mocked bank answers only. The behaviour of individual banks it handles comes from the DK specification and from what other FinTS libraries report; reports from real banks are welcome.
 
@@ -312,7 +349,7 @@ If the built-in parser cannot process a statement, the response has `success: fa
 
 What goes wrong with the bank comes back as a response, never as an exception: check `response.success`. If the bank answered with a problem, see `response.bankAnswers`. If the exchange itself failed (network error, timeout, a failing HTTP status, an unreadable or protocol-breaking answer) or the answer could not be processed (for example a statement that does not parse), `success` is `false` and `response.error` has a `message` and the original error as `cause` (for a failure of the exchange the underlying error, such as the `TimeoutError`; for a protocol problem without one, the `BankCommunicationError` itself). The response's `statements` and `rawDocuments` are empty lists if nothing was received. This also applies when a later message of the same dialog fails or is refused by the bank before or during the order, such as HKSPA after the login or a failed TAN continuation: the call's response then has `success: false`, that message's bank answers added to `bankAnswers` and its `error` if it has one, and keeps what was received. A dialog that failed this way is ended; start a new one for the next call. A failure of the final HKEND does not change the result; the dialog has ended either way.
 
-Transfers are the one exception. When the exchange fails during a transfer step and the bank's answers so far don't show that it received the order, `transfer()`, `confirmTransfer()` and `transferWithTan()` throw the `BankCommunicationError`: the bank may have the order all the same, so the outcome is unknown (see "SEPA credit transfers" above). When the answers do show it, the response has `outcomeUncertain` instead. When the dialog fails before the order is sent, the response is a failed one like any other.
+For transfers, a failed response also says whether the bank may have executed the order: `outcomeUncertain` once the order went out, `retrySafe` when it did not execute it (see "SEPA credit transfers" above).
 
 Mistakes in how the library is used are thrown: missing or invalid configuration, calls in the wrong order (for example continuing a dialog that has ended), an unsupported transaction or account, and invalid data that cannot be encoded.
 
