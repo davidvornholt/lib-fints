@@ -88,8 +88,10 @@ type PendingTransfer = {
  * A unique end-to-end reference for a transfer the caller gave none: 32 hexadecimal digits,
  * within the 35 characters and the character set SEPA allows
  */
-function generateEndToEndId(): string {
-	return randomBytes(16).toString('hex');
+function withEndToEndId(endToEndId: string | undefined): string | undefined {
+	return endToEndId === undefined || endToEndId === ''
+		? randomBytes(16).toString('hex')
+		: endToEndId;
 }
 
 /**
@@ -507,8 +509,7 @@ export class FinTSClient {
 						bic: transfer.bic,
 						amount: transfer.amount,
 						purpose: transfer.purpose,
-						// The reference to find the transfer by, whatever becomes of it
-						endToEndId: transfer.endToEndId || generateEndToEndId(),
+						endToEndId: withEndToEndId(transfer.endToEndId),
 						debtorName: transfer.debtorName,
 					}
 				: transfer;
@@ -616,10 +617,10 @@ export class FinTSClient {
 	 * response with `requiresVopConfirmation` or `requiresTan` when the user decides against the
 	 * transfer.
 	 * @param transferId the `transferId` of the transfer to drop
-	 * @returns the dropped transfer, with `retrySafe` once the bank ended the dialog, or with
-	 * `outcomeUncertain` when its answer to the end of the dialog got lost: an approval in the
-	 * app may then still be open at the bank. Undefined when that transfer is no longer in
-	 * progress, and nothing is sent then.
+	 * @returns the dropped transfer: `retrySafe` when the order was not sent yet, or when the
+	 * bank confirmed the end of the dialog and nothing it said allows that it executes the
+	 * order; otherwise `outcomeUncertain`, for example when an approval in the app may still be
+	 * open. Undefined when that transfer is no longer in progress, and nothing is sent then.
 	 * @throws Error while a step of the transfer still waits for the bank's answer: that
 	 * answer may already have executed it
 	 */
@@ -639,21 +640,44 @@ export class FinTSClient {
 		this.currentTransfer = undefined;
 		const { order, dialog } = transfer;
 		order.status = 'failed';
-		const ended = dialog.hasEnded ? undefined : (await dialog.end()).get(HKEND.Id);
+		let ended: ClientResponse | undefined;
+		let failure: unknown;
+
+		try {
+			ended = dialog.hasEnded ? undefined : (await dialog.end()).get(HKEND.Id);
+		} catch (error) {
+			// Such as an answer that cannot be read: the dialog is over here all the same
+			failure = error;
+		}
+
 		const details: TransferDetails = {
 			...this.transferDetails(order, dialog),
 			bankAnswers: ended?.bankAnswers ?? [],
-			error: ended?.error,
+			error: failure === undefined ? ended?.error : toExchangeError(failure),
 		};
 
-		// Without the bank's answer to HKEND an approval in the app may still be open
-		return ended?.error
-			? stoppedTransfer(
-					details,
-					'The transfer was cancelled, but the answer to the end of its dialog did not arrive, so an approval in the app may still be open. Decline it there, and check the account before sending the transfer again.',
-					true,
-				)
-			: stoppedTransfer(details, 'The transfer was cancelled. It was not executed.', false);
+		if (!order.evidence.paymentSent) {
+			return stoppedTransfer(
+				details,
+				'The transfer was cancelled before it was sent. It was not executed.',
+				false,
+			);
+		}
+
+		// Without the bank's confirmation of the end of the dialog an approval in the app may
+		// still be open
+		if (failure !== undefined || (ended !== undefined && (!!ended.error || !ended.success))) {
+			return stoppedTransfer(
+				details,
+				'The transfer was cancelled, but the bank did not confirm the end of its dialog, so an approval in the app may still be open. Decline it there, and check the account before sending the transfer again.',
+				true,
+			);
+		}
+
+		// The end of the dialog says nothing about what the bank did before it, such as an
+		// approval given in the app in the meantime
+		const { reason, uncertain } = order.evidence.giveUp('The transfer was cancelled.');
+		return stoppedTransfer(details, reason, uncertain);
 	}
 
 	private async startCustomerOrderInteraction(
@@ -886,8 +910,10 @@ export class FinTSClient {
 
 				if (waitedSeconds + waitSeconds > VOP_TIMEOUT_SECONDS) {
 					order.status = 'failed';
+					// The bank has the order and may still execute it once its check is done
 					const { reason, uncertain } = order.evidence.giveUp(
 						`The bank did not deliver the Verification of Payee result within ${VOP_TIMEOUT_SECONDS} seconds.`,
+						true,
 					);
 					response = stoppedTransfer(response, reason, uncertain);
 					break;

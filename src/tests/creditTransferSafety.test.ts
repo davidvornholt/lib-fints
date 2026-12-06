@@ -581,7 +581,6 @@ describe('FinTSClient SEPA credit transfer safety', () => {
 		});
 
 		it('reports a cancellation the bank answered as safe to send again', async () => {
-			client.selectTanMethod(946);
 			bank.responses.push(initOk(), matchWithTan(), endOk());
 			const pending = await client.transfer(ACCOUNT, TRANSFER);
 
@@ -594,6 +593,83 @@ describe('FinTSClient SEPA credit transfer safety', () => {
 			});
 			expect(await client.cancelTransfer(pending.transferId)).toBeUndefined();
 			expect(sentOrders().at(-1)).toEqual(['HKEND']);
+		});
+
+		it('reports a cancellation while an approval in the app is open as uncertain', async () => {
+			// The user may approve in the app before the end of the dialog reaches the bank
+			client.selectTanMethod(946);
+			bank.responses.push(initOk(), matchWithTan(), endOk());
+			const pending = await client.transfer(ACCOUNT, TRANSFER);
+
+			expect(await client.cancelTransfer(pending.transferId)).toMatchObject({
+				...UNCERTAIN,
+				retrySafe: false,
+			});
+		});
+
+		it('reports a cancellation whose end of the dialog the bank refused as uncertain', async () => {
+			bank.responses.push(initOk(), matchWithTan(), answer("HIRMG:2:2+9800::Dialog abgebrochen.'"));
+			const pending = await client.transfer(ACCOUNT, TRANSFER);
+
+			expect(await client.cancelTransfer(pending.transferId)).toMatchObject({
+				...UNCERTAIN,
+				retrySafe: false,
+			});
+		});
+
+		it('reports a cancellation whose end of the dialog cannot be read, with its reference', async () => {
+			bank.responses.push(initOk(), matchWithTan(), answer(OK, hirms(3, TAN_REQUIRED)));
+			const pending = await client.transfer(ACCOUNT, TRANSFER);
+
+			expect(await client.cancelTransfer(pending.transferId)).toMatchObject({
+				...UNCERTAIN,
+				retrySafe: false,
+				transferId: pending.transferId,
+				endToEndId: TRANSFER.endToEndId,
+				error: { message: expect.stringMatching(/HITAN/) },
+			});
+			expect(await client.cancelTransfer(pending.transferId)).toBeUndefined();
+		});
+
+		it('reports a cancellation before the order was sent as safe, even without an answer', async () => {
+			bank.responses.push(
+				answer(OK, "HIRMS:3:2:5+0030::Sicherheitsfreigabe erforderlich.'", hitan('INIT-REF')),
+				new Error('connection lost'),
+			);
+			const pending = await client.transfer(ACCOUNT, TRANSFER);
+
+			expect(pending.requiresTan).toBe(true);
+			expect(await client.cancelTransfer(pending.transferId)).toMatchObject({
+				success: false,
+				outcomeUncertain: false,
+				retrySafe: true,
+				error: { message: 'connection lost' },
+			});
+			expect(payments()).toBe(0);
+		});
+
+		it('reports an order answered without a result or a refusal as uncertain', async () => {
+			bank.responses.push(initOk(), answer(OK), endOk());
+
+			expect(await client.transfer(ACCOUNT, TRANSFER)).toMatchObject({
+				...UNCERTAIN,
+				retrySafe: false,
+			});
+		});
+
+		it('reports a duplicate in answer to the first order as uncertain', async () => {
+			// The bank may have the same order from an earlier dialog, and executed it
+			bank.responses.push(
+				initOk(),
+				answer("HIRMG:2:2+9050::Teilweise fehlerhaft.'", hirms(4, '9390::Doppeleinreichung.')),
+				endOk(),
+			);
+
+			expect(await client.transfer(ACCOUNT, TRANSFER)).toMatchObject({
+				...UNCERTAIN,
+				retrySafe: false,
+			});
+			expect(payments()).toBe(1);
 		});
 
 		it('reports a transfer as not sent when the dialog initialisation got no answer', async () => {

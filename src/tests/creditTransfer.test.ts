@@ -642,7 +642,8 @@ describe('FinTSClient SEPA credit transfer', () => {
 
 			const response = await client.transfer(ACCOUNT, TRANSFER);
 
-			expect(response.success).toBe(false);
+			// The bank has the order and may still execute it once its check is done
+			expect(response).toMatchObject({ success: false, outcomeUncertain: true, retrySafe: false });
 			expect(response.failureReason).toMatch(/within 60 seconds/);
 			expect(sleep).toHaveBeenCalledTimes(6);
 			expect(sentOrders().at(-1)).toEqual(['HKEND']);
@@ -1110,6 +1111,18 @@ describe('FinTSClient SEPA credit transfer', () => {
 
 			expect(second.endToEndId).toMatch(/^[0-9a-f]{32}$/);
 			expect(second.endToEndId).not.toBe(first.endToEndId);
+		});
+
+		it('refuses a reference that is neither a text nor left out, sending nothing', async () => {
+			for (const endToEndId of [false, 0, null]) {
+				await expect(
+					client.transfer(ACCOUNT, {
+						...TRANSFER,
+						endToEndId: endToEndId as unknown as string,
+					}),
+				).rejects.toBeInstanceOf(SepaValidationError);
+			}
+			expect(bank.sent).toHaveLength(0);
 		});
 
 		it('returns it also when the transfer stops before anything is sent', async () => {
@@ -2028,6 +2041,8 @@ describe('FinTSClient SEPA credit transfer', () => {
 			const log = { log: (...values: unknown[]) => printed.push(values.map(String).join(' ')) };
 			const saved: unknown[] = [];
 			const savePayment = async (payment: unknown) => {
+				// Saved before the transfer's first message, the login, goes out
+				expect(bank.sent).toHaveLength(0);
 				saved.push(payment);
 			};
 			await new AsyncFunction('client', 'account', 'rl', 'console', 'savePayment', example)(
@@ -2082,6 +2097,20 @@ describe('FinTSClient SEPA credit transfer', () => {
 			expect(printed).toContain('Verification of Payee: noMatch');
 			expect(printed).toContain('Bei Abweichungen haftet die Bank nicht.');
 			expect(printed.join('\n')).not.toMatch(/accepted/);
+			expect(printed.join('\n')).toMatch(/cancelled/);
+			expect(sentOrders().at(-1)).toEqual(['HKEND']);
+		});
+
+		it('warns when the end of a cancelled transfer got no answer', async () => {
+			bank.responses.push(
+				initOk(),
+				answer(WARNINGS, hirms(3, CHECK_RESULT), hivppSingle('RVNM')),
+				new Error('connection lost'),
+			);
+
+			const { printed } = await runExample(['no']);
+
+			expect(printed.join('\n')).toMatch(/may have executed the transfer/);
 			expect(sentOrders().at(-1)).toEqual(['HKEND']);
 		});
 	});

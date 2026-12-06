@@ -5,6 +5,7 @@ import type { InternationalAccount } from '../dataGroups/InternationalAccount.js
 import type { CustomerMessage, Message } from '../message.js';
 import type { Pain001Message } from '../pain001Builder.js';
 import type { Segment } from '../segment.js';
+import { HITAN, type HITANSegment } from '../segments/HITAN.js';
 import { HIVPP, type HIVPPSegment } from '../segments/HIVPP.js';
 import { HKCCS, type HKCCSSegment } from '../segments/HKCCS.js';
 import { HKVPA, type HKVPASegment } from '../segments/HKVPA.js';
@@ -95,16 +96,12 @@ export type TransferDetails = Omit<
 		Pick<TransferResponseFields, 'success' | 'failureReason' | 'outcomeUncertain' | 'retrySafe'>
 	>;
 
-/** A response for a step the bank accepted */
 export function acceptedTransfer(details: TransferDetails): TransferAccepted {
 	const { failureReason: _reason, ...rest } = details;
 	return { ...rest, success: true, outcomeUncertain: false, retrySafe: false };
 }
 
-/**
- * A response for a transfer that stopped
- * @param uncertain whether the bank may have executed it all the same
- */
+/** @param uncertain whether the bank may have executed the transfer all the same */
 export function stoppedTransfer(
 	details: TransferDetails,
 	reason: string,
@@ -356,6 +353,35 @@ function findHivpp(message: Message): HIVPPSegment | undefined {
 	return segments.find((segment) => segment.vopId !== undefined) ?? segments[0];
 }
 
+/**
+ * The response with the challenge a bank sends after a match it needs no HKVPA for (3091)
+ * without flagging it with 0030 or 3955, as phpFinTS and robocode13/lib-fints#51 expect of
+ * Atruvia banks (DK VoP specification E.8.1 rule 3). A HITAN of `noref`, or 3076 next to
+ * 3091, is no challenge: the bank executes the order without one (rule 2).
+ */
+function withChallengeAfterMatch(message: Message, base: ClientResponse): ClientResponse {
+	const hitan = message.findSegment<HITANSegment>(HITAN.Id);
+
+	if (
+		base.requiresTan ||
+		!base.success ||
+		!message.hasReturnCode(3091) ||
+		message.hasReturnCode(3076) ||
+		!hitan?.orderReference ||
+		hitan.orderReference === 'noref'
+	) {
+		return base;
+	}
+
+	return {
+		...base,
+		requiresTan: true,
+		tanReference: hitan.orderReference,
+		tanChallenge: hitan.challenge ?? '',
+		tanMediaName: hitan.tanMedia,
+	};
+}
+
 function withoutTan(response: ClientResponse): ClientResponse {
 	const {
 		tanReference: _reference,
@@ -410,6 +436,8 @@ abstract class TransferOrderInteraction extends CustomerOrderInteraction {
 				requiresTan: false,
 			};
 		}
+
+		base = withChallengeAfterMatch(message, base);
 
 		if (base.requiresTan && !base.tanReference) {
 			// A challenge that cannot be answered: the evidence so far decides
@@ -678,7 +706,8 @@ export class CreditTransferInteraction extends TransferOrderInteraction {
 		order.check.take(message, hivpp, order.evidence.touchdownPoint);
 
 		if (!hivpp) {
-			return { stop: 'The bank answered without a Verification of Payee result.' };
+			// Received, but neither checked nor refused: the bank may still execute it
+			return { stop: 'The bank answered without a Verification of Payee result.', uncertain: true };
 		}
 
 		if (hivpp.vopId === undefined) {

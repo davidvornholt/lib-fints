@@ -182,8 +182,9 @@ while (response.success && (response.requiresVopConfirmation || response.require
     }
 
     if ((await rl.question('Send the transfer anyway? (yes/no) ')) !== 'yes') {
-      await client.cancelTransfer(response.transferId);
-      return;
+      // the cancelled transfer, which the checks below handle like any other end
+      response = (await client.cancelTransfer(response.transferId)) ?? response;
+      break;
     }
     response = await client.confirmTransfer(response.transferId);
   } else {
@@ -238,12 +239,12 @@ Things to know before using it:
 - **The order goes to the bank once.** The only time it is sent again is with the confirmation of a payee check result (HKVPA with the order, as the DK specification has it), once, and only while the bank holds nothing of the first one that it could execute. Whatever else would send it again ends the transfer with `outcomeUncertain` instead.
 - **A decision holds for its result only.** When the bank sends a different payee check result after the user decided on one, with a TAN or a confirmation, the transfer ends instead of asking again: unexecuted where the bank holds nothing it could execute, otherwise with `outcomeUncertain`. Changing the `vop` of a response changes nothing.
 - **A TAN goes out with the TAN method of its challenge.** `confirmTransfer()` and `transferWithTan()` throw without sending anything when no TAN method of version 6 or later is selected, or, for a TAN, when it is not the method the challenge was issued for; the transfer stays pending, so select the method again and repeat the call.
-- **A lost answer leaves the outcome open.** If, for example, the connection fails while the order is at the bank, the bank may have executed it. Every failure after the message with the order went out resolves with `outcomeUncertain`, with the answers so far and the cause in `error`; a failure before it is a failed response with `retrySafe`. Check the account before sending an uncertain transfer again: sending it again is a new payment, even with the same `endToEndId`, and nothing stops the bank from executing both. Protecting against sending it twice is up to the application.
+- **A lost answer leaves the outcome open.** If, for example, the connection fails while the order is at the bank, the bank may have executed it. When the order has gone out and an answer gets lost or can't be read, the response has `outcomeUncertain`, the answers so far and the cause in `error`; a failure before the order went out is a failed response with `retrySafe`. Nothing that happens with the bank is thrown. Check the account before sending an uncertain transfer again: sending it again is a new payment, even with the same `endToEndId`, and nothing stops the bank from executing both. Protecting against sending it twice is up to the application.
 - **Every transfer has an `endToEndId`.** Without one of the caller's, the library generates a unique one (32 hexadecimal digits). Every response returns it, so that the transfer can be looked up in the statements (see below).
 - **One transfer at a time.** A client handles one transfer at a time, in its own dialog, which stays open while the client waits for the decision or the TAN. Banks end idle dialogs after some minutes. Every response carries the `transferId` of its transfer; `confirmTransfer()` and `cancelTransfer()` take it, and `transferWithTan()` takes only the `tanReference` of the challenge outstanding, so that a late decision cannot act on another transfer. A call made while the previous one still waits for the bank throws without sending anything.
-- **Cancelling ends the dialog.** `cancelTransfer()` resolves with the transfer's response: `retrySafe` once the bank answered the end of the dialog, `outcomeUncertain` when that answer got lost, because an approval in the app may then still be open.
+- **Cancelling ends the dialog.** `cancelTransfer()` resolves with the transfer's response: `retrySafe` when the order was not sent yet, or when the bank confirmed the end of the dialog and nothing it said allows that it executes the order; otherwise `outcomeUncertain`, for example when an approval in the app may still be open.
 - **Synchronize once after upgrading.** A `bankingInformation` saved by an earlier release of this library lacks the bank's Verification of Payee parameters (HIVPPS), and `canTransfer()` stays false without them. `synchronize()` then asks the bank for its whole BPD again, keeping the system ID; persist the updated `bankingInformation` afterwards.
-- **Asynchronous checks are polled for up to 60 seconds.** Some banks deliver the VoP result only after a while; `transfer()` waits as long as the bank says before asking again, and stops the transfer when it would have to wait more than 60 seconds in total: unexecuted if the bank has not yet received the order, otherwise with `outcomeUncertain`, since the bank may still execute it.
+- **Asynchronous checks are polled for up to 60 seconds.** Some banks deliver the VoP result only after a while; `transfer()` waits as long as the bank says before asking again, and stops the transfer with `outcomeUncertain` when it would have to wait more than 60 seconds in total, since the bank has the order and may still execute it.
 
 #### Finding a transfer whose outcome is uncertain
 
@@ -251,7 +252,11 @@ After `outcomeUncertain`, look for the transfer's `endToEndId` in the account's 
 
 ```typescript
 const today = new Date();
-const statements = await client.getAccountStatements(account, today, today);
+let statements = await client.getAccountStatements(account, today, today);
+while (statements.success && statements.requiresTan) {
+  const tan = await rl.question(statements.tanChallenge + ': ');
+  statements = await client.getAccountStatementsWithTan(statements.tanReference!, tan || undefined);
+}
 const booked = statements.success
   ? statements.statements
       .flatMap((statement) => statement.transactions)

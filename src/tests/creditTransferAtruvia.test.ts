@@ -22,12 +22,14 @@ vi.mock('../httpClient.js', async () => ({
 }));
 
 /**
- * The answers of an Atruvia bank (Volksbanken, SecureGo plus) as recorded in phpFinTS'
- * tests (Tests/Unit/Integration/Atruvia/SendTransferVoPTest.php), which
+ * How the answers of an Atruvia bank (Volksbanken, SecureGo plus) are handled, as recorded in
+ * phpFinTS' tests (Tests/Unit/Integration/Atruvia/SendTransferVoPTest.php), which
  * robocode13/lib-fints#51 replays as well. Codes, texts and segments are as recorded; only
  * the segment numbers the answers refer to are those of this library's messages (HKVPP 3,
- * HKCCS 4, HKTAN 5 in the order, HKVPA 3, HKCCS 4, HKTAN 5 in the confirmation), and the
- * payment status report is about the order sent here instead of phpFinTS' one.
+ * HKCCS 4, HKTAN 5 in the order, HKVPA 3, HKCCS 4, HKTAN 5 in the confirmation, as the DK
+ * VoP specification draws them; phpFinTS sends HKCCS, HKTAN, HKVPP and HKCCS, HKVPA, HKTAN),
+ * and the payment status report is about the order sent here instead of phpFinTS' one.
+ * Whether Atruvia accepts this order of segments only a live bank can tell.
  */
 describe('FinTSClient SEPA credit transfer against recorded Atruvia answers', () => {
 	let client: FinTSClient;
@@ -131,15 +133,14 @@ describe('FinTSClient SEPA credit transfer against recorded Atruvia answers', ()
 	});
 
 	it('goes straight to the approval when the bank needs no confirmation (3091) after polling', async () => {
-		// phpFinTS constructs this one from the specification (E.8.1.1.1); the challenge is
-		// flagged with 3955, as in the recorded answer to the confirmation
+		// phpFinTS constructs this one from the specification (E.8.1.1.1), with a challenge that
+		// no 0030 or 3955 flags
 		bank.responses.push(
 			initOk(),
 			pollingNeeded(),
 			answer(
 				"HIRMG:2:2+0010::Nachricht entgegengenommen.'",
 				"HIRMS:3:2:3+3091::VOP-Ausführungsauftrag nicht benötigt.+0025::Keine Namensabweichung.'",
-				"HIRMS:4:2:3+3955::Sicherheitsfreigabe erfolgt über anderen Kanal.'",
 				hivppReport(pain002('RCVC'), VOP_ID),
 				`HITAN:6:7:5+4++${TAN_REFERENCE}+Bitte bestätigen Sie den Vorgang in Ihrer SecureGo plus App'`,
 			),
@@ -197,6 +198,30 @@ describe('FinTSClient SEPA credit transfer against recorded Atruvia answers', ()
 			['HKVPP', 'HKCCS', 'HKTAN'],
 			['HKEND'],
 		]);
+	});
+
+	it('sends HKVPA with the approval when the bank asks for it with a polled match, without 3091', async () => {
+		bank.responses.push(
+			initOk(),
+			pollingNeeded(),
+			answer(
+				"HIRMG:2:2+0010::Nachricht entgegengenommen.'",
+				"HIRMS:3:2:3+0025::Keine Namensabweichung.+3955::Sicherheitsfreigabe erfolgt über anderen Kanal.'",
+				hivppReport(pain002('RCVC'), VOP_ID),
+				`HITAN:6:7:5+4++${TAN_REFERENCE}+Bitte bestätigen Sie den Vorgang in Ihrer SecureGo plus App'`,
+			),
+		);
+
+		const pending = await client.transfer(ACCOUNT, TRANSFER);
+
+		expect(pending).toMatchObject({ requiresTan: true, tanReference: TAN_REFERENCE });
+
+		bank.responses.push(executed(), endOk());
+		const done = await client.transferWithTan(TAN_REFERENCE);
+
+		expect(done).toMatchObject({ success: true, requiresTan: false });
+		expect(sentOrders()[3]).toEqual(['HKVPA', 'HKTAN']);
+		expect(bank.sent[3].findSegment<HKVPASegment>('HKVPA')?.vopId).toBe(VOP_ID);
 	});
 
 	it('hands a partial match back for the decision', async () => {

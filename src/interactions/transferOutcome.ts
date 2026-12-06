@@ -275,7 +275,8 @@ export class TransferEvidence {
 			this.waived ||= !this.executed && this.waivers.size === 2;
 		}
 
-		if (paymentHas(DUPLICATE) && (kind === 'continuation' || this.received !== undefined)) {
+		// A duplicate may be of an order the bank got in an earlier dialog and executed
+		if (paymentHas(DUPLICATE)) {
 			this.duplicate = true;
 		}
 
