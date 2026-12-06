@@ -1032,9 +1032,10 @@ export class FinTSClient {
 }
 
 /**
- * A failure in a later message of the same dialog, such as HKSPA after the login or HKEND after
- * the order, is stored under that message's segment. The caller only gets one response, so it
- * carries the failure: `success` is false and `error` is the first error of the dialog.
+ * A failure in a later message of the same dialog, such as HKSPA after the login, is stored under
+ * that message's segment. The caller only gets one response, so it carries the failure: `success`
+ * is false and `error` is the first error of the dialog. A failure of the final HKEND is left out:
+ * the order's result is complete and the dialog has ended either way.
  */
 function withDialogError<T extends ClientResponse>(
 	response: T,
@@ -1044,6 +1045,10 @@ function withDialogError<T extends ClientResponse>(
 		return response;
 	}
 
-	const error = [...responses.values()].find((other) => other.error)?.error;
-	return error ? { ...response, success: false, error } : response;
+	for (const [segId, other] of responses) {
+		if (segId !== HKEND.Id && other.error) {
+			return { ...response, success: false, error: other.error };
+		}
+	}
+	return response;
 }
