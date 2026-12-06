@@ -378,6 +378,7 @@ function withChallengeAfterMatch(message: Message, base: ClientResponse): Client
 		requiresTan: true,
 		tanReference: hitan.orderReference,
 		tanChallenge: hitan.challenge ?? '',
+		tanChallengeHhdUc: hitan.challengeHhdUc,
 		tanMediaName: hitan.tanMedia,
 	};
 }
@@ -785,7 +786,11 @@ export class VopPollInteraction extends TransferOrderInteraction {
 		}
 
 		const hivpp = findHivpp(message);
-		const unexpected = { stop: 'Unexpected answer to the Verification of Payee poll.' };
+		// The bank has the order: an answer that neither checks nor refuses it leaves it open
+		const unexpected = {
+			stop: 'Unexpected answer to the Verification of Payee poll.',
+			uncertain: true,
+		};
 
 		if (!hivpp) {
 			return unexpected;

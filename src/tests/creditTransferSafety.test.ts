@@ -617,6 +617,35 @@ describe('FinTSClient SEPA credit transfer safety', () => {
 			});
 		});
 
+		it('reports a cancellation whose end of the dialog the bank answered with an error and a challenge as uncertain', async () => {
+			bank.responses.push(
+				initOk(),
+				matchWithTan(),
+				answer("HIRMG:2:2+9050::Teilweise fehlerhaft.'", hirms(3, TAN_REQUIRED), hitan('END-REF')),
+			);
+			const pending = await client.transfer(ACCOUNT, TRANSFER);
+
+			expect(await client.cancelTransfer(pending.transferId)).toMatchObject({
+				...UNCERTAIN,
+				retrySafe: false,
+			});
+		});
+
+		it('reports a poll answered without a result or a refusal as uncertain', async () => {
+			bank.responses.push(
+				initOk(),
+				answer(WARNINGS, hirms(3, MORE), hivppPending()),
+				answer(OK),
+				endOk(),
+			);
+
+			expect(await client.transfer(ACCOUNT, TRANSFER)).toMatchObject({
+				...UNCERTAIN,
+				retrySafe: false,
+			});
+			expect(payments()).toBe(1);
+		});
+
 		it('reports a cancellation whose end of the dialog cannot be read, with its reference', async () => {
 			bank.responses.push(initOk(), matchWithTan(), answer(OK, hirms(3, TAN_REQUIRED)));
 			const pending = await client.transfer(ACCOUNT, TRANSFER);

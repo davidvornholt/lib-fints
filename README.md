@@ -182,8 +182,11 @@ while (response.success && (response.requiresVopConfirmation || response.require
     }
 
     if ((await rl.question('Send the transfer anyway? (yes/no) ')) !== 'yes') {
-      // the cancelled transfer, which the checks below handle like any other end
-      response = (await client.cancelTransfer(response.transferId)) ?? response;
+      const cancelled = await client.cancelTransfer(response.transferId);
+      if (!cancelled) {
+        return; // cancelled elsewhere already
+      }
+      response = cancelled;
       break;
     }
     response = await client.confirmTransfer(response.transferId);

@@ -666,7 +666,14 @@ export class FinTSClient {
 
 		// Without the bank's confirmation of the end of the dialog an approval in the app may
 		// still be open
-		if (failure !== undefined || (ended !== undefined && (!!ended.error || !ended.success))) {
+		const endRefused =
+			ended !== undefined &&
+			(!!ended.error ||
+				!ended.success ||
+				ended.requiresTan ||
+				ended.bankAnswers.some((answer) => answer.code >= 9000));
+
+		if (failure !== undefined || endRefused) {
 			return stoppedTransfer(
 				details,
 				'The transfer was cancelled, but the bank did not confirm the end of its dialog, so an approval in the app may still be open. Decline it there, and check the account before sending the transfer again.',
