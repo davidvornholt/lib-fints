@@ -409,20 +409,26 @@ export class FinTSClient {
 /**
  * A failure in a later message of the same dialog, such as HKSPA after the login, is stored under
  * that message's segment. The caller only gets one response, so it carries the failure: `success`
- * is false and `error` is the first error of the dialog. A failure of the final HKEND is left out:
- * the order's result is complete and the dialog has ended either way.
+ * is false, the failed message's bank answers are added to `bankAnswers`, and `error` is its error.
+ * A message the bank refused (a 9xxx code) has no `error`; its bank answers say why. A failure of
+ * the final HKEND is left out: the order's result is complete and the dialog has ended either way.
  */
 function withDialogError<T extends ClientResponse>(
 	response: T,
 	responses: Map<string, ClientResponse>,
 ): T {
-	if (response.error) {
+	if (!response.success) {
 		return response;
 	}
 
 	for (const [segId, other] of responses) {
-		if (segId !== HKEND.Id && other.error) {
-			return { ...response, success: false, error: other.error };
+		if (segId !== HKEND.Id && !other.success) {
+			return {
+				...response,
+				success: false,
+				bankAnswers: [...response.bankAnswers, ...other.bankAnswers],
+				error: other.error,
+			};
 		}
 	}
 	return response;
