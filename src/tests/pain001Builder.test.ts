@@ -66,6 +66,18 @@ describe('selectPain001Format', () => {
 		);
 	});
 
+	it('reads the formats a bank lists in the notation of DFÜ-Abkommen Anlage 3', () => {
+		expect(
+			selectPain001Format([
+				'sepade:xsd:pain.001.001.03.xsd',
+				'sepade:xsd:pain.001.001.03_GBIC_2.xsd',
+				'sepade:xsd:pain.001.001.09.xsd',
+				'sepade:xsd:pain.001.001.09_GBIC_4.xsd',
+			]),
+		).toBe(PAIN_001_001_09);
+		expect(selectPain001Format(['sepade.pain.001.001.03.xsd'])).toBe(PAIN_001_001_03);
+	});
+
 	it('returns undefined when the bank lists only formats this library does not write', () => {
 		expect(selectPain001Format(['urn:iso:std:iso:20022:tech:xsd:pain.001.001.12'])).toBeUndefined();
 	});

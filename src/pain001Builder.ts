@@ -164,7 +164,20 @@ export function selectPain001Format(supportedSepaFormats?: string[]): string | u
 		return PAIN_001_001_09;
 	}
 
-	return SUPPORTED_FORMATS.find((format) => formats.includes(format));
+	const schemas = formats.map(schemaName);
+	return SUPPORTED_FORMATS.find((format) => schemas.includes(schemaName(format)));
+}
+
+/**
+ * The bare schema name of a SEPA format, such as pain.001.001.09. Banks list a format
+ * either as its URN or in the notation of DFÜ-Abkommen Anlage 3, such as
+ * sepade:xsd:pain.001.001.09.xsd (Atruvia) or sepade.pain.001.001.03.xsd.
+ */
+function schemaName(format: string): string {
+	return format
+		.trim()
+		.replace(/^(urn:iso:std:iso:20022:tech:xsd:|sepade:xsd:|sepade\.)/, '')
+		.replace(/\.xsd$/, '');
 }
 
 /**
