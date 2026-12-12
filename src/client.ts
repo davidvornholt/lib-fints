@@ -33,6 +33,7 @@ import { HKIDN } from './segments/HKIDN.js';
 import { HKKAZ } from './segments/HKKAZ.js';
 import { HKKKU } from './segments/HKKKU.js';
 import { HKSAL } from './segments/HKSAL.js';
+import { HKSPA } from './segments/HKSPA.js';
 import { HKTAB } from './segments/HKTAB.js';
 import { HKWPD } from './segments/HKWPD.js';
 import type { TanMethod } from './tanMethod.js';
@@ -108,7 +109,9 @@ export class FinTSClient {
 	async synchronize(): Promise<SynchronizeResponse> {
 		this.currentDialog = new Dialog(this.config, true);
 		const responses = await this.currentDialog.start();
-		return withDialogError(responses.get(HKIDN.Id) as SynchronizeResponse, responses);
+		// HKSPA only adds the SEPA data of the accounts, and some banks (ING) refuse it in the first
+		// synchronization, before a TAN method is chosen. The synchronization has what it needs by then.
+		return withDialogError(responses.get(HKIDN.Id) as SynchronizeResponse, responses, [HKSPA.Id]);
 	}
 
 	/**
@@ -445,24 +448,36 @@ export class FinTSClient {
  * is false, the failed message's bank answers are added to `bankAnswers`, and `error` is its error.
  * A message the bank refused (a 9xxx code) has no `error`; its bank answers say why. A failure of
  * the final HKEND is left out: the order's result is complete and the dialog has ended either way.
+ * A message the caller names as optional (HKSPA in `synchronize()`) keeps `success` as it is; its
+ * bank answers are still added to `bankAnswers`.
  */
 function withDialogError<T extends ClientResponse>(
 	response: T,
 	responses: Map<string, ClientResponse>,
+	optionalSegIds: string[] = [],
 ): T {
 	if (!response.success) {
 		return response;
 	}
 
+	let result = response;
 	for (const [segId, other] of responses) {
-		if (segId !== HKEND.Id && !other.success) {
-			return {
-				...response,
-				success: false,
-				bankAnswers: [...response.bankAnswers, ...other.bankAnswers],
-				error: other.error,
-			};
+		if (segId === HKEND.Id || other.success) {
+			continue;
 		}
+
+		if (optionalSegIds.includes(segId)) {
+			// The caller can see why in the bank answers, but the result stays what it was
+			result = { ...result, bankAnswers: [...result.bankAnswers, ...other.bankAnswers] };
+			continue;
+		}
+
+		return {
+			...result,
+			success: false,
+			bankAnswers: [...result.bankAnswers, ...other.bankAnswers],
+			error: other.error,
+		};
 	}
-	return response;
+	return result;
 }
