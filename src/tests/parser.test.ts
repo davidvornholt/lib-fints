@@ -24,4 +24,43 @@ describe('splitBySeparator', () => {
 		expect(segments[3]).toBe('hello?+world??');
 		expect(segments[6]).toBe('1');
 	});
+
+	describe('an "@" that does not start binary data', () => {
+		it('stays a character of the text and does not hang', () => {
+			expect(splitBySeparator('x@1 ', "'")).toEqual(['x@1 ']);
+			expect(
+				splitBySeparator("HIRMG:2:2+0010::Hilfe unter info@24bank.de.'HNHBS:3:1+1'", "'"),
+			).toEqual(['HIRMG:2:2+0010::Hilfe unter info@24bank.de.', 'HNHBS:3:1+1']);
+		});
+
+		it('keeps the segments behind it when a later segment has binary data', () => {
+			expect(
+				splitBySeparator(
+					"HIRMG:2:2+0010::info@24bank.de.'HITAN:3:7:4+4++ref+Text+@5@abcde'HNHBS:4:1+1'",
+					"'",
+				),
+			).toEqual([
+				'HIRMG:2:2+0010::info@24bank.de.',
+				'HITAN:3:7:4+4++ref+Text+@5@abcde',
+				'HNHBS:4:1+1',
+			]);
+		});
+
+		it('skips empty binary data as a whole', () => {
+			expect(splitBySeparator("HITAN:2:7:3+4+@0@+7 Tage'HNHBS:3:1+1'", "'")).toEqual([
+				'HITAN:2:7:3+4+@0@+7 Tage',
+				'HNHBS:3:1+1',
+			]);
+		});
+
+		it('does not read a sign or trailing text as a length', () => {
+			for (const text of ['a@-3@b', 'a@+5@b', 'a@24bank@b', 'a@@b']) {
+				expect(splitBySeparator(`${text}'c`, "'")).toEqual([text, 'c']);
+			}
+		});
+
+		it('still skips real binary data, including a separator inside it', () => {
+			expect(splitBySeparator("A+@3@a'b'C'D", "'")).toEqual(["A+@3@a'b", 'C', 'D']);
+		});
+	});
 });
