@@ -749,7 +749,30 @@ describe('FinTSClient', () => {
 			error: { message: cause.message, cause },
 		});
 
-		it('fails synchronize when HKSPA fails after the login', async () => {
+		it('keeps synchronize successful when the bank refuses HKSPA, as ING does in the first synchronization', async () => {
+			const refusal = { code: 9120, text: 'Unerwartete Nachricht.' };
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse>([
+					['HKIDN', { ...ok(), bankingInformationUpdated: true }],
+					[
+						'HKSPA',
+						{
+							...ok([{ code: 9800, text: 'Der Dialog wurde abgebrochen.' }, refusal]),
+							success: false,
+						},
+					],
+				]),
+			);
+
+			const response = await client.synchronize();
+
+			expect(response.success).toBe(true);
+			expect(response.error).toBeUndefined();
+			expect(response.bankingInformationUpdated).toBe(true);
+			expect(response.bankAnswers).toContainEqual(refusal);
+		});
+
+		it('keeps synchronize successful when HKSPA fails after the login', async () => {
 			dialogStartMock.mockResolvedValueOnce(
 				new Map<string, ClientResponse>([
 					['HKIDN', { ...ok(), bankingInformationUpdated: true }],
@@ -759,26 +782,38 @@ describe('FinTSClient', () => {
 
 			const response = await client.synchronize();
 
-			expect(response.success).toBe(false);
-			expect(response.error?.cause).toBe(cause);
+			expect(response.success).toBe(true);
+			expect(response.error).toBeUndefined();
 			expect(response.bankingInformationUpdated).toBe(true);
 		});
 
-		it('fails synchronize when the bank refuses HKSPA after the login', async () => {
-			const refusal = { code: 9010, text: 'Auftrag abgelehnt' };
+		it('fails synchronize when another message after the login fails', async () => {
 			dialogStartMock.mockResolvedValueOnce(
 				new Map<string, ClientResponse>([
 					['HKIDN', { ...ok(), bankingInformationUpdated: true }],
-					['HKSPA', { ...ok([refusal]), success: false }],
+					['HKSPA', ok()],
+					['HKTAB', failed()],
 				]),
 			);
 
 			const response = await client.synchronize();
 
 			expect(response.success).toBe(false);
-			expect(response.error).toBeUndefined();
-			expect(response.bankAnswers).toContainEqual(refusal);
-			expect(response.bankingInformationUpdated).toBe(true);
+			expect(response.error?.cause).toBe(cause);
+		});
+
+		it('does not make HKSPA optional for an order', async () => {
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse>([
+					['HKIDN', ok()],
+					['HKSAL', ok()],
+					['HKSPA', failed()],
+				]),
+			);
+
+			const response = await client.getAccountBalance('1234567890');
+
+			expect(response.success).toBe(false);
 		});
 
 		it('keeps the order response when the bank refuses HKEND after it', async () => {

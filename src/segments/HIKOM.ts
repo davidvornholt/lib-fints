@@ -7,13 +7,17 @@ import { DataGroup } from '../dataGroups/DataGroup.js';
 import type { Segment } from '../segment.js';
 import { SegmentDefinition } from '../segmentDefinition.js';
 
+/** Service type of a HIKOM entry that is an address for PIN/TAN (HTTPS) */
+export const HTTPS_SERVICE = 3;
+
 export type HIKOMSegment = Segment & {
 	bankIdentification: Bank;
 	defaultLanguage: Language;
-	comParams: ComParams;
+	comParams: ComParams[];
 };
 
 export type ComParams = {
+	/** 1 = T-Online, 2 = TCP/IP, 3 = HTTPS; only 3 is an address for PIN/TAN */
 	service: number;
 	address: string;
 	addressExt?: string;
@@ -43,7 +47,7 @@ export class HIKOM extends SegmentDefinition {
 				new Numeric('filterVer', 0, 1, 3),
 			],
 			1,
-			1,
+			9,
 		),
 	];
 }

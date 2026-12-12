@@ -8,7 +8,7 @@ It is a modified version of Robert Weber's lib-fints and keeps its license, LGPL
 
 - `main` mirrors upstream's `main` and nothing else. Bring it up to date with `gh repo sync davidvornholt/lib-fints -b main` when you need it; the fork build leaves it alone, so that upstream's workflow changes never start running here unreviewed.
 - `dv`, the default branch, is what gets published: upstream's release tags and the branches below, joined with merge commits. Never squash or rebase into `dv`, because the build tells from the merge history what `dv` already contains, and the repository allows only merge commits for that reason.
-- Each change the fork carries is a branch that could go upstream on its own: `feat/sepa-credit-transfer` (upstream pull request 50, whose head it is), `feat/tan-media` (`getTanMedia()`), and `fix/bank-reply-checks`. Start a new one from upstream's latest release tag, review it in a fork pull request against `main`, and merge it into `dv` through a pull request whose branch is `dv` with that merge.
+- The only change the fork still carries is `feat/sepa-credit-transfer` ([upstream pull request 50](https://github.com/robocode13/lib-fints/pull/50)). Upstream 1.7.0 includes the TAN media and bank reply changes. Start a new change from upstream's latest release tag, review it in a fork pull request against `main`, and merge it into `dv` through a pull request whose branch is `dv` with that merge.
 - `dv` is the default branch, so a fresh clone checks it out. A change meant for upstream starts from `upstream/main` or an upstream release tag, never from `dv`: check with `git log upstream/main..<branch>` that it lists only that change before opening the upstream pull request.
 
 ## The fork build
@@ -34,7 +34,7 @@ A failed run opens an issue labelled `fork-build` that names what broke, or comm
 
 Once an upstream release contains SEPA transfers, through upstream pull request 50 or the competing 51, the build opens an issue labelled `fork-plan-end`. Then:
 
-1. Move Kontor back to the upstream package `lib-fints`. What upstream still lacks from `feat/tan-media` and `fix/bank-reply-checks` either goes upstream first or goes back into Kontor as a patch, as it was before the fork.
+1. Move Kontor back to the upstream package `lib-fints`.
 2. Stop the build with `gh workflow disable fork-build.yml`, deprecate the package with `npm deprecate @davidvornholt/lib-fints "Use lib-fints"`, and make `main` the default branch again.
 
 If upstream merges pull request 51 instead of 50, its release conflicts with `dv`, and the build also opens a `fork-build` issue. Don't repair that one: end the plan instead.

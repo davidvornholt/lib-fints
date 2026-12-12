@@ -20,7 +20,8 @@ describe('HttpClient with an undecodable response', () => {
 			vi
 				.fn()
 				.mockImplementation(
-					async () => new Response(Buffer.from(`garbage${secret}`, 'latin1').toString('base64')),
+					async () =>
+						new Response(Buffer.from(`HNHBK:1:3'garbage${secret}`, 'latin1').toString('base64')),
 				),
 		);
 		vi.spyOn(Message, 'decode').mockImplementation(() => {
@@ -37,5 +38,27 @@ describe('HttpClient with an undecodable response', () => {
 			'cannot decode',
 		);
 		expect(errors).toHaveBeenCalled();
+	});
+
+	it('reports a reply that is not a FinTS message, such as an HTML page, without decoding it', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi
+				.fn()
+				.mockImplementation(
+					async () =>
+						new Response(
+							Buffer.from('<html><body>Wartung. Mail an info@bank.de 24</body></html>').toString(
+								'base64',
+							),
+						),
+				),
+		);
+		const decode = vi.spyOn(Message, 'decode');
+
+		await expect(new HttpClient('http://bank.example').sendMessage(message)).rejects.toThrow(
+			'not a FinTS message',
+		);
+		expect(decode).not.toHaveBeenCalled();
 	});
 });

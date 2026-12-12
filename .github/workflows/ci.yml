@@ -73,4 +73,13 @@ jobs:
 
       - name: Publish to NPM
         if: steps.npm-package-version.outputs.should_publish == 'true'
-        run: npm publish
+        run: |
+          # A prerelease such as 1.8.0-beta.1 is published under its own dist-tag (beta), so that
+          # `latest` and ranges like ^1.7.0 never pick it up; npm 11 requires the tag anyway
+          version=$(node -p "require('./package.json').version")
+          if [[ "$version" == *-* ]]; then
+            prerelease="${version#*-}"
+            npm publish --tag "${prerelease%%.*}"
+          else
+            npm publish
+          fi

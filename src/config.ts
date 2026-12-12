@@ -134,6 +134,13 @@ export class FinTSConfig {
 	}
 
 	/**
+	 * Whether to use the HTTPS address the bank lists in its communication parameters (HIKOM) for
+	 * later dialogs. Off by default: every dialog sends the PIN to the banking URL, so it stays the
+	 * URL you configured unless you opt in. Only an entry for HTTPS (service type 3) is used.
+	 */
+	followBankEndpoint = false;
+
+	/**
 	 * The FinTS URL of the bank
 	 */
 	get bankingUrl(): string {
