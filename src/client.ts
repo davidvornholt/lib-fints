@@ -27,6 +27,7 @@ import { StatementInteractionMT940 } from './interactions/statementInteractionMT
 import { DKKKU } from './segments/DKKKU.js';
 import { HKCAZ } from './segments/HKCAZ.js';
 import { HKEKA } from './segments/HKEKA.js';
+import { HKEND } from './segments/HKEND.js';
 import { HKIDN } from './segments/HKIDN.js';
 import { HKKAZ } from './segments/HKKAZ.js';
 import { HKKKU } from './segments/HKKKU.js';
@@ -80,7 +81,7 @@ export class FinTSClient {
 	async synchronize(): Promise<SynchronizeResponse> {
 		this.currentDialog = new Dialog(this.config, true);
 		const responses = await this.currentDialog.start();
-		return responses.get(HKIDN.Id) as SynchronizeResponse;
+		return withDialogError(responses.get(HKIDN.Id) as SynchronizeResponse, responses);
 	}
 
 	/**
@@ -363,11 +364,11 @@ export class FinTSClient {
 
 		const response = responses.get(interaction.segId);
 		if (response) {
-			return response;
+			return withDialogError(response, responses);
 		} else {
 			const lastResponse = [...responses.values()].at(-1);
 			if (lastResponse) {
-				return lastResponse;
+				return withDialogError(lastResponse, responses);
 			} else {
 				throw new Error(
 					`No response received for customer interaction with segment ID '${interaction.segId}'`,
@@ -390,17 +391,45 @@ export class FinTSClient {
 		for (const segId of segIds) {
 			const response = responses.get(segId);
 			if (response) {
-				return response;
+				return withDialogError(response, responses);
 			}
 		}
 
 		const lastResponse = [...responses.values()].at(-1);
 		if (lastResponse) {
-			return lastResponse;
+			return withDialogError(lastResponse, responses);
 		} else {
 			throw new Error(
 				`No response received for customer interaction with segment IDs '${segIds.join(', ')}'`,
 			);
 		}
 	}
+}
+
+/**
+ * A failure in a later message of the same dialog, such as HKSPA after the login, is stored under
+ * that message's segment. The caller only gets one response, so it carries the failure: `success`
+ * is false, the failed message's bank answers are added to `bankAnswers`, and `error` is its error.
+ * A message the bank refused (a 9xxx code) has no `error`; its bank answers say why. A failure of
+ * the final HKEND is left out: the order's result is complete and the dialog has ended either way.
+ */
+function withDialogError<T extends ClientResponse>(
+	response: T,
+	responses: Map<string, ClientResponse>,
+): T {
+	if (!response.success) {
+		return response;
+	}
+
+	for (const [segId, other] of responses) {
+		if (segId !== HKEND.Id && !other.success) {
+			return {
+				...response,
+				success: false,
+				bankAnswers: [...response.bankAnswers, ...other.bankAnswers],
+				error: other.error,
+			};
+		}
+	}
+	return response;
 }
