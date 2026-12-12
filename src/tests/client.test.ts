@@ -730,6 +730,180 @@ describe('FinTSClient', () => {
 		});
 	});
 
+	describe('a failure later in the same dialog', () => {
+		const ok = (bankAnswers = [{ code: 20, text: 'Auftrag ausgeführt' }]): ClientResponse => ({
+			dialogId: 'DIALOG1',
+			success: true,
+			requiresTan: false,
+			bankingInformationUpdated: false,
+			bankAnswers,
+		});
+
+		const cause = new Error('Request failed with status code 503');
+		const failed = (): ClientResponse => ({
+			dialogId: 'DIALOG1',
+			success: false,
+			requiresTan: false,
+			bankingInformationUpdated: false,
+			bankAnswers: [],
+			error: { message: cause.message, cause },
+		});
+
+		it('keeps synchronize successful when the bank refuses HKSPA, as ING does in the first synchronization', async () => {
+			const refusal = { code: 9120, text: 'Unerwartete Nachricht.' };
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse>([
+					['HKIDN', { ...ok(), bankingInformationUpdated: true }],
+					[
+						'HKSPA',
+						{
+							...ok([{ code: 9800, text: 'Der Dialog wurde abgebrochen.' }, refusal]),
+							success: false,
+						},
+					],
+				]),
+			);
+
+			const response = await client.synchronize();
+
+			expect(response.success).toBe(true);
+			expect(response.error).toBeUndefined();
+			expect(response.bankingInformationUpdated).toBe(true);
+			expect(response.bankAnswers).toContainEqual(refusal);
+		});
+
+		it('keeps synchronize successful when HKSPA fails after the login', async () => {
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse>([
+					['HKIDN', { ...ok(), bankingInformationUpdated: true }],
+					['HKSPA', failed()],
+				]),
+			);
+
+			const response = await client.synchronize();
+
+			expect(response.success).toBe(true);
+			expect(response.error).toBeUndefined();
+			expect(response.bankingInformationUpdated).toBe(true);
+		});
+
+		it('fails synchronize when another message after the login fails', async () => {
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse>([
+					['HKIDN', { ...ok(), bankingInformationUpdated: true }],
+					['HKSPA', ok()],
+					['HKTAB', failed()],
+				]),
+			);
+
+			const response = await client.synchronize();
+
+			expect(response.success).toBe(false);
+			expect(response.error?.cause).toBe(cause);
+		});
+
+		it('does not make HKSPA optional for an order', async () => {
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse>([
+					['HKIDN', ok()],
+					['HKSAL', ok()],
+					['HKSPA', failed()],
+				]),
+			);
+
+			const response = await client.getAccountBalance('1234567890');
+
+			expect(response.success).toBe(false);
+		});
+
+		it('keeps the order response when the bank refuses HKEND after it', async () => {
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse | AccountBalanceResponse>([
+					['HKIDN', ok()],
+					[
+						'HKSAL',
+						{
+							...ok(),
+							balance: { date: new Date('2025-12-23'), currency: 'EUR', balance: 1000.0 },
+						} as AccountBalanceResponse,
+					],
+					['HKEND', { ...ok([{ code: 9800, text: 'Dialog abgebrochen' }]), success: false }],
+				]),
+			);
+
+			const response = (await client.getAccountBalance('1234567890')) as AccountBalanceResponse;
+
+			expect(response.success).toBe(true);
+			expect(response.bankAnswers).toEqual([{ code: 20, text: 'Auftrag ausgeführt' }]);
+			expect(response.balance?.balance).toBe(1000.0);
+		});
+
+		it('keeps the order response when HKEND fails after it', async () => {
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse | AccountBalanceResponse>([
+					['HKIDN', ok()],
+					[
+						'HKSAL',
+						{
+							...ok(),
+							balance: { date: new Date('2025-12-23'), currency: 'EUR', balance: 1000.0 },
+						} as AccountBalanceResponse,
+					],
+					['HKEND', failed()],
+				]),
+			);
+
+			const response = (await client.getAccountBalance('1234567890')) as AccountBalanceResponse;
+
+			expect(response.success).toBe(true);
+			expect(response.error).toBeUndefined();
+			expect(response.balance?.balance).toBe(1000.0);
+		});
+
+		it('keeps the response of an order continued with a TAN when HKEND fails after it', async () => {
+			dialogContinueMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse | AccountBalanceResponse>([
+					[
+						'HKSAL',
+						{
+							...ok(),
+							balance: { date: new Date('2025-12-23'), currency: 'EUR', balance: 1000.0 },
+						} as AccountBalanceResponse,
+					],
+					['HKEND', failed()],
+				]),
+			);
+
+			const response = await client.getAccountBalanceWithTan('TANREF123', '123456');
+
+			expect(response.success).toBe(true);
+			expect(response.error).toBeUndefined();
+			expect(response.balance?.balance).toBe(1000.0);
+		});
+
+		it('keeps the order response when the dialog ends without a failure', async () => {
+			dialogStartMock.mockResolvedValueOnce(
+				new Map<string, ClientResponse | AccountBalanceResponse>([
+					['HKIDN', ok()],
+					[
+						'HKSAL',
+						{
+							...ok(),
+							balance: { date: new Date('2025-12-23'), currency: 'EUR', balance: 1000.0 },
+						} as AccountBalanceResponse,
+					],
+					['HKEND', ok([{ code: 100, text: 'Dialog beendet' }])],
+				]),
+			);
+
+			const response = await client.getAccountBalance('1234567890');
+
+			expect(response.success).toBe(true);
+			expect(response.error).toBeUndefined();
+			expect(response.balance?.balance).toBe(1000.0);
+		});
+	});
+
 	describe('capability checks', () => {
 		describe('canGetAccountBalance', () => {
 			it('returns true for general capability when bank supports it', () => {

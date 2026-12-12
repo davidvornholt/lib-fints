@@ -318,6 +318,14 @@ The `TanMethod` object contains a property `tanMediaRequirement` and if this is 
 
 The property `activeTanMedia` contains a list of the TAN media names you can use for selection.
 
+That list comes with a synchronization. To fetch it on its own, call `client.getTanMedia()`, which returns the names of the active TAN media in `tanMediaList`; `client.canGetTanMedia()` tells whether the bank supports that. Getting the names before choosing one may look circular, but `getTanMedia()` works before any TAN media is selected, because its dialog doesn't need a media name. It needs the BPD from a first synchronization, so the sequence is:
+
+1. `client.synchronize()`, with no TAN method selected that requires a TAN media
+2. `client.selectTanMethod(tanMethodId)`
+3. `client.getTanMedia()`
+4. `client.selectTanMedia(name)`, with one of the names in `tanMediaList`
+5. `client.synchronize()` again, or the first transaction
+
 #### Banking Information may be updated any time
 
 The `bankingInformation` is primarily obtained through the `synchronize()` calls as demonstrated above. However, it is possible that the banking information may have changed since the last synchronization call. To address this, the BPD and UPD are versioned, and with every transaction made, not just synchronizations, the currently used versions are provided to the bank. If any changes have occurred, the bank will send back new versions of the BPD and UPD respectively. This process is managed by the client, but it is essential to check the `bankingInformationUpdated` property, which is available in every response. This property indicates if there have been any changes, and it is important to persist the new version for future sessions. The most up-to-date version of the `bankingInformation` object can always be retrieved using `config.bankingInformation`.
@@ -339,7 +347,7 @@ If the built-in parser cannot process a statement, the response has `success: fa
 
 ### Errors
 
-What goes wrong with the bank comes back as a response, never as an exception: check `response.success`. If the bank answered with a problem, see `response.bankAnswers`. If the exchange itself failed (network error, timeout, a failing HTTP status, an unreadable or protocol-breaking answer) or the answer could not be processed (for example a statement that does not parse), `success` is `false` and `response.error` has a `message` and the original error as `cause` (for a failure of the exchange the underlying error, such as the `TimeoutError`; for a protocol problem without one, the `BankCommunicationError` itself). The response's `statements` and `rawDocuments` are empty lists if nothing was received. A dialog that failed this way is ended; start a new one for the next call.
+What goes wrong with the bank comes back as a response, never as an exception: check `response.success`. If the bank answered with a problem, see `response.bankAnswers`. If the exchange itself failed (network error, timeout, a failing HTTP status, an unreadable or protocol-breaking answer) or the answer could not be processed (for example a statement that does not parse), `success` is `false` and `response.error` has a `message` and the original error as `cause` (for a failure of the exchange the underlying error, such as the `TimeoutError`; for a protocol problem without one, the `BankCommunicationError` itself). The response's `statements` and `rawDocuments` are empty lists if nothing was received. This also applies when a later message of the same dialog fails or is refused by the bank before or during the order, such as HKSPA after the login or a failed TAN continuation: the call's response then has `success: false`, that message's bank answers added to `bankAnswers` and its `error` if it has one, and keeps what was received. A dialog that failed this way is ended; start a new one for the next call. A failure of the final HKEND does not change the result; the dialog has ended either way. The same goes for HKSPA in `synchronize()`: it only adds the SEPA data of the accounts, and some banks (ING) refuse it in the first synchronization, so `success` stays `true` and the refusal is in `bankAnswers`.
 
 For transfers, a failed response also says whether the bank may have executed the order: `outcomeUncertain` once the order went out, `retrySafe` when it did not execute it (see "SEPA credit transfers" above).
 
@@ -355,6 +363,12 @@ config.debugEnabled = true;
 
 This will print out all sent messages and received responses to the console in a structured format.
 
+### The banking URL
+
+Every dialog sends the PIN to the banking URL. The library keeps the URL you configured. The bank lists its own addresses in its answer (`HIKOM`), and the library ignores them unless you set `config.followBankEndpoint = true` before the first dialog. It then uses the first entry for HTTPS (service type 3) and adds `https://` if the entry has no scheme. Entries for T-Online or TCP/IP are never used.
+
+If you saved banking information from an older version (1.6.0 or earlier), its `bpd.url` may hold an address from the bank's answer. Set `bpd.url` to the URL you want before you start a session from it.
+
 ### Timeout for requests to the bank
 
 By default a request waits for the bank's answer as long as the connection lasts. To give up on a bank that doesn't answer, set a timeout in milliseconds; it applies to every request of every client:
@@ -366,6 +380,10 @@ HttpClient.timeoutMs = 30_000;
 ```
 
 A request that takes longer is aborted. Like every other communication failure it is reported as a response with `success: false` and an `error`, whose `cause` is the `TimeoutError`.
+
+### Redirects
+
+A request is not sent on to where the bank's server redirects it. Every message carries the PIN, and a 307 or 308 redirect would send it again, to the new address, while the bank may already have processed the message. Configure the bank URL that answers directly, with `https`: a URL that redirects (for example from `http` to `https`) fails with `Request failed with status code 3xx`.
 
 ## Supported Transactions
 

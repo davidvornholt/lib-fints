@@ -42,6 +42,7 @@ import {
 } from './interactions/portfolioInteraction.js';
 import { StatementInteractionCAMT } from './interactions/statementInteractionCAMT.js';
 import { StatementInteractionMT940 } from './interactions/statementInteractionMT940.js';
+import { TanMediaInteraction, type TanMediaResponse } from './interactions/tanMediaInteraction.js';
 import { buildPain001, type CreditTransfer, selectPain001Format } from './pain001Builder.js';
 import { errorMessage, type ResponseError, toResponseError } from './responseError.js';
 import { DKKKU } from './segments/DKKKU.js';
@@ -56,6 +57,7 @@ import { HKKAZ } from './segments/HKKAZ.js';
 import { HKKKU } from './segments/HKKKU.js';
 import { HKSAL } from './segments/HKSAL.js';
 import { HKSPA } from './segments/HKSPA.js';
+import { HKTAB } from './segments/HKTAB.js';
 import { HKVPA } from './segments/HKVPA.js';
 import { HKVPP } from './segments/HKVPP.js';
 import { HKWPD } from './segments/HKWPD.js';
@@ -146,13 +148,40 @@ export class FinTSClient {
 	}
 
 	/**
+	 * Checks if the bank supports fetching the TAN media names (HKTAB)
+	 * @returns true if the bank supports fetching the TAN media names
+	 */
+	canGetTanMedia(): boolean {
+		return this.config.isTransactionSupported(HKTAB.Id);
+	}
+
+	/**
+	 * Fetches the names of the user's active TAN media (HKTAB), such as the device a pushTAN
+	 * app runs on, so that one can be chosen with selectTanMedia(). Check canGetTanMedia() first.
+	 *
+	 * The dialog's initialisation refers to HKTAB in its HKTAN instead of to HKIDN, as FinTS
+	 * PIN/TAN chapter B.4.3.1 prescribes for PIN/TAN management orders, and the bank ignores
+	 * the TAN media name there. This works before the client knows a TAN media name, which a
+	 * TAN method that requires one would otherwise need for the dialog initialisation.
+	 * @returns the TAN media response, with the names in tanMediaList
+	 */
+	async getTanMedia(): Promise<TanMediaResponse> {
+		return (await this.startCustomerOrderInteraction(
+			new TanMediaInteraction(),
+			HKTAB.Id,
+		)) as TanMediaResponse;
+	}
+
+	/**
 	 * Synchronizes information with the bank, updating config.bankingInformation
 	 * @returns the synchronization response
 	 */
 	async synchronize(): Promise<SynchronizeResponse> {
 		this.currentDialog = new Dialog(this.config, true);
 		const responses = await this.currentDialog.start();
-		return responses.get(HKIDN.Id) as SynchronizeResponse;
+		// HKSPA only adds the SEPA data of the accounts, and some banks (ING) refuse it in the first
+		// synchronization, before a TAN method is chosen. The synchronization has what it needs by then.
+		return withDialogError(responses.get(HKIDN.Id) as SynchronizeResponse, responses, [HKSPA.Id]);
 	}
 
 	/**
@@ -687,20 +716,26 @@ export class FinTSClient {
 		return stoppedTransfer(details, reason, uncertain);
 	}
 
+	/**
+	 * @param initTanReference the order a PIN/TAN management dialog's initialisation refers
+	 * to in its HKTAN (see Dialog.initTanReference)
+	 */
 	private async startCustomerOrderInteraction(
 		interaction: CustomerOrderInteraction,
+		initTanReference?: string,
 	): Promise<ClientResponse> {
 		this.currentDialog = new Dialog(this.config, false);
+		this.currentDialog.initTanReference = initTanReference;
 		this.currentDialog.addCustomerInteraction(interaction);
 		const responses = await this.currentDialog.start();
 
 		const response = responses.get(interaction.segId);
 		if (response) {
-			return response;
+			return withDialogError(response, responses);
 		} else {
 			const lastResponse = [...responses.values()].at(-1);
 			if (lastResponse) {
-				return lastResponse;
+				return withDialogError(lastResponse, responses);
 			} else {
 				throw new Error(
 					`No response received for customer interaction with segment ID '${interaction.segId}'`,
@@ -723,13 +758,13 @@ export class FinTSClient {
 		for (const segId of segIds) {
 			const response = responses.get(segId);
 			if (response) {
-				return response;
+				return withDialogError(response, responses);
 			}
 		}
 
 		const lastResponse = [...responses.values()].at(-1);
 		if (lastResponse) {
-			return lastResponse;
+			return withDialogError(lastResponse, responses);
 		} else {
 			throw new Error(
 				`No response received for customer interaction with segment IDs '${segIds.join(', ')}'`,
@@ -1061,4 +1096,44 @@ export class FinTSClient {
 	private sleep(milliseconds: number): Promise<void> {
 		return new Promise((resolve) => setTimeout(resolve, milliseconds));
 	}
+}
+
+/**
+ * A failure in a later message of the same dialog, such as HKSPA after the login, is stored under
+ * that message's segment. The caller only gets one response, so it carries the failure: `success`
+ * is false, the failed message's bank answers are added to `bankAnswers`, and `error` is its error.
+ * A message the bank refused (a 9xxx code) has no `error`; its bank answers say why. A failure of
+ * the final HKEND is left out: the order's result is complete and the dialog has ended either way.
+ * A message the caller names as optional (HKSPA in `synchronize()`) keeps `success` as it is; its
+ * bank answers are still added to `bankAnswers`.
+ */
+function withDialogError<T extends ClientResponse>(
+	response: T,
+	responses: Map<string, ClientResponse>,
+	optionalSegIds: string[] = [],
+): T {
+	if (!response.success) {
+		return response;
+	}
+
+	let result = response;
+	for (const [segId, other] of responses) {
+		if (segId === HKEND.Id || other.success) {
+			continue;
+		}
+
+		if (optionalSegIds.includes(segId)) {
+			// The caller can see why in the bank answers, but the result stays what it was
+			result = { ...result, bankAnswers: [...result.bankAnswers, ...other.bankAnswers] };
+			continue;
+		}
+
+		return {
+			...result,
+			success: false,
+			bankAnswers: [...result.bankAnswers, ...other.bankAnswers],
+			error: other.error,
+		};
+	}
+	return result;
 }

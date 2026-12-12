@@ -11,6 +11,23 @@ registerSegments();
 
 describe('Message', () => {
 	describe('decoding', () => {
+		it('with an unescaped "@" in a bank text, followed by a segment with binary data', () => {
+			const message = Message.decode(
+				"HNHBK:1:3+000000000128+300+abc+1+abc:1'HIRMG:2:2+0010::Hilfe unter info@24bank.de.'HITAN:3:7:4+4++ref+Text+@5@abcde'HNHBS:4:1+1'",
+			);
+
+			expect(message.segments.map((segment) => segment.header.segId)).toEqual([
+				'HNHBK',
+				'HIRMG',
+				'HITAN',
+				'HNHBS',
+			]);
+		});
+
+		it('fails on text that is not a message, without hanging', () => {
+			expect(() => Message.decode('x@1 ')).toThrow();
+		});
+
 		it('with known segments', () => {
 			const message = Message.decode(
 				"HNHBK:1:3+000000000108+300+0+1'HKIDN:2:2+280:12030000+9999999999+0+0'HKVVB:3:3+0+0+0+ABCDEF+1.0'HNHBS:4:1+1'",

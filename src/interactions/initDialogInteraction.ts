@@ -9,7 +9,7 @@ import type { Segment } from '../segment.js';
 import type { BusinessTransactionParameterSegment } from '../segments/businessTransactionParameter.js';
 import { HIBPA, type HIBPASegment } from '../segments/HIBPA.js';
 import { HIKIM, type HIKIMSegment } from '../segments/HIKIM.js';
-import { HIKOM, type HIKOMSegment } from '../segments/HIKOM.js';
+import { HIKOM, type HIKOMSegment, HTTPS_SERVICE } from '../segments/HIKOM.js';
 import { HIPINS, type HIPINSSegment } from '../segments/HIPINS.js';
 import { HISYN, type HISYNSegment } from '../segments/HISYN.js';
 import { HITANS, type HITANSSegment, type HitansTanMethod } from '../segments/HITANS.js';
@@ -143,12 +143,16 @@ export class InitDialogInteraction extends CustomerInteraction {
 				);
 			});
 
+			// The PIN goes to this address in every later dialog, so the bank's HIKOM entries are only
+			// followed when the caller asked for it, and then only an HTTPS entry (service 3).
 			let bankingUrl = this.config.bankingUrl;
-			const hikom = response.findSegment<HIKOMSegment>(HIKOM.Id);
-			if (hikom) {
-				bankingUrl = hikom?.comParams.address;
-				if (!bankingUrl.toLowerCase().startsWith('https://')) {
-					bankingUrl = `https://${bankingUrl}`;
+			if (this.config.followBankEndpoint) {
+				const hikom = response.findSegment<HIKOMSegment>(HIKOM.Id);
+				const https = hikom?.comParams.find((entry) => entry.service === HTTPS_SERVICE);
+				if (https) {
+					bankingUrl = https.address.toLowerCase().startsWith('https://')
+						? https.address
+						: `https://${https.address}`;
 				}
 			}
 
@@ -252,6 +256,12 @@ export class InitDialogInteraction extends CustomerInteraction {
 		this.config.bankingInformation.bankMessages = bankMessages;
 
 		clientResponse.bankingInformation = this.config.bankingInformation;
+
+		// A dialog opened for a PIN/TAN management order carries only that order (FinTS
+		// PIN/TAN chapter B.4.3.1)
+		if (this.dialog?.initTanReference !== undefined) {
+			return;
+		}
 
 		if (
 			this.config.selectedTanMethod &&
