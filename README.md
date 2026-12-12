@@ -273,7 +273,12 @@ What to keep in mind:
 - **Not finding it proves nothing.** Some banks don't show the end-to-end reference on the payer's side, and a transfer may show only once the bank has booked it, which can take until the next business day. Look for the amount, the payee's IBAN and the date as well, and ask the user to check the account in the bank's app when in doubt.
 - **Finding it settles it.** A booking with the transfer's `endToEndId` is the transfer; don't send it again.
 
-The transfer flow has been tested against mocked bank answers only. The behaviour of individual banks it handles comes from the DK specification and from what other FinTS libraries report; reports from real banks are welcome.
+The transfer flow has run live against two banks, with small amounts:
+
+- **A Sparkasse:** a transfer between two accounts of the same holder at the same Sparkasse. The bank accepted the check in front of the order (HKVPP, HKCCS, HKTAN) and executed the transfer right away, without a TAN and without a payee check result (`vop.result` is `notApplicable`).
+- **A Volksbank (Atruvia), with a decoupled TAN method:** a transfer to the payer's own account and one to another payee, both with a matching name. In both, the bank delivered the match on the first poll and waited for a decision on it (`requiresVopConfirmation`), and `confirmTransfer()` (HKVPA, HKCCS, HKTAN) executed the transfer: without a TAN for the own account, after the approval in the app for the other payee.
+
+No live run has seen a close match, a mismatch, a TAN entered by hand or a bank that is still waiting for the approval in the app. The rest of the behaviour of individual banks comes from the DK specification and from what other FinTS libraries report, and it is tested against mocked bank answers. Reports from other banks are welcome.
 
 The pain.001 builder (`buildPain001()`) and the pain.002 parser (`parsePain002()`) are exported for applications that need them on their own.
 
@@ -347,7 +352,7 @@ If the built-in parser cannot process a statement, the response has `success: fa
 
 ### Errors
 
-What goes wrong with the bank comes back as a response, never as an exception: check `response.success`. If the bank answered with a problem, see `response.bankAnswers`. If the exchange itself failed (network error, timeout, a failing HTTP status, an unreadable or protocol-breaking answer) or the answer could not be processed (for example a statement that does not parse), `success` is `false` and `response.error` has a `message` and the original error as `cause` (for a failure of the exchange the underlying error, such as the `TimeoutError`; for a protocol problem without one, the `BankCommunicationError` itself). The response's `statements` and `rawDocuments` are empty lists if nothing was received. This also applies when a later message of the same dialog fails or is refused by the bank before or during the order, such as HKSPA after the login or a failed TAN continuation: the call's response then has `success: false`, that message's bank answers added to `bankAnswers` and its `error` if it has one, and keeps what was received. A dialog that failed this way is ended; start a new one for the next call. A failure of the final HKEND does not change the result; the dialog has ended either way.
+What goes wrong with the bank comes back as a response, never as an exception: check `response.success`. If the bank answered with a problem, see `response.bankAnswers`. If the exchange itself failed (network error, timeout, a failing HTTP status, an unreadable or protocol-breaking answer) or the answer could not be processed (for example a statement that does not parse), `success` is `false` and `response.error` has a `message` and the original error as `cause` (for a failure of the exchange the underlying error, such as the `TimeoutError`; for a protocol problem without one, the `BankCommunicationError` itself). The response's `statements` and `rawDocuments` are empty lists if nothing was received. This also applies when a later message of the same dialog fails or is refused by the bank before or during the order, such as HKSPA after the login or a failed TAN continuation: the call's response then has `success: false`, that message's bank answers added to `bankAnswers` and its `error` if it has one, and keeps what was received. A dialog that failed this way is ended; start a new one for the next call. A failure of the final HKEND does not change the result; the dialog has ended either way. The same goes for HKSPA in `synchronize()`: it only adds the SEPA data of the accounts, and some banks (ING) refuse it in the first synchronization, so `success` stays `true` and the refusal is in `bankAnswers`.
 
 For transfers, a failed response also says whether the bank may have executed the order: `outcomeUncertain` once the order went out, `retrySafe` when it did not execute it (see "SEPA credit transfers" above).
 
@@ -362,6 +367,12 @@ config.debugEnabled = true;
 ```
 
 This will print out all sent messages and received responses to the console in a structured format.
+
+### The banking URL
+
+Every dialog sends the PIN to the banking URL. The library keeps the URL you configured. The bank lists its own addresses in its answer (`HIKOM`), and the library ignores them unless you set `config.followBankEndpoint = true` before the first dialog. It then uses the first entry for HTTPS (service type 3) and adds `https://` if the entry has no scheme. Entries for T-Online or TCP/IP are never used.
+
+If you saved banking information from an older version (1.6.0 or earlier), its `bpd.url` may hold an address from the bank's answer. Set `bpd.url` to the URL you want before you start a session from it.
 
 ### Timeout for requests to the bank
 
