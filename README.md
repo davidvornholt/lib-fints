@@ -226,6 +226,12 @@ config.debugEnabled = true;
 
 This will print out all sent messages and received responses to the console in a structured format.
 
+### The banking URL
+
+Every dialog sends the PIN to the banking URL. The library keeps the URL you configured. The bank lists its own addresses in its answer (`HIKOM`), and the library ignores them unless you set `config.followBankEndpoint = true` before the first dialog. It then uses the first entry for HTTPS (service type 3) and adds `https://` if the entry has no scheme. Entries for T-Online or TCP/IP are never used.
+
+If you saved banking information from an older version (1.6.0 or earlier), its `bpd.url` may hold an address from the bank's answer. Set `bpd.url` to the URL you want before you start a session from it.
+
 ### Timeout for requests to the bank
 
 By default a request waits for the bank's answer as long as the connection lasts. To give up on a bank that doesn't answer, set a timeout in milliseconds; it applies to every request of every client:
