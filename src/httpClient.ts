@@ -56,6 +56,10 @@ export class HttpClient {
 			const responseText = responseBuffer.toString('latin1');
 
 			try {
+				// A maintenance or firewall page that comes with HTTP 200 is not a FinTS message
+				if (!responseText.startsWith('HNHBK')) {
+					throw new Error('The reply of the bank is not a FinTS message');
+				}
 				const customerOrderMessage = message as CustomerOrderMessage;
 				const responseMessage = Message.decode(
 					responseText,
